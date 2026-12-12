@@ -1745,23 +1745,22 @@ class Model:
                     if not consumed:
                         break
                     out.append(tok)
-                    force_close = budget is not None and budget["active"] and budget["left"] <= 0
-                    if force_close:
-                        # Emit the marker even when the pending decode window cannot
-                        # render it, and drop that window so it cannot repeat bytes.
-                        budget["active"] = False
-                        pre = rd = len(out)
-                        text += close_text
-                        yield close_text, None
-                        continue
-                    if budget is not None and budget["active"]:
+                    canonical_close = budget is not None and budget["active"] and tok == close_id
+                    if budget is not None and budget["active"] and not canonical_close:
                         budget["left"] -= 1
                     prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
                     cur = self.tok.decode(out[pre:], skip_special_tokens=skip_special_tokens)
-                    if len(cur) <= len(prev) or cur.endswith("\ufffd"):
-                        continue
                     delta = cur[len(prev):]
-                    pre, rd = rd, len(out)
+                    if canonical_close:
+                        # Flush buffered bytes at the committed close before resuming answer decoding.
+                        if not cur.startswith(prev) or not delta.endswith(close_text):
+                            delta = self.tok.decode(out[rd:-1], skip_special_tokens=skip_special_tokens) + close_text
+                        pre = rd = len(out)
+                        budget["active"] = False
+                    else:
+                        if not delta or cur.endswith("\ufffd"):
+                            continue
+                        pre, rd = rd, len(out)
                     full = text + delta
                     cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
                     if cut >= 0:
