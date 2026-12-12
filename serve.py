@@ -612,45 +612,62 @@ class Engine:
                 self.active = {}
 
     def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None,
-                 budget_active=None):
+                 budget_active=None, budget_left=None):
         """Yield generated token ids. A stop token is yielded last, not consumed;
         the caller may stop iterating at any point.
 
         With reasoning_budget (a zero-arg callable returning None or a token id to
-        force) every item is (token id, consumed). Decoding stays on plain `next`
-        while budget_active (a zero-arg callable) is true, then falls through to
-        speculative decoding for the rest of the reply."""
+        force) every item is (token id, consumed). While budget_active (a zero-arg
+        callable) is true, decoding is plain `next`, or speculative rounds when
+        budget_left (a zero-arg callable returning the tokens left) says two or more
+        are left: each round is then capped at left - 1, because a round can leave one
+        sampled token pending and the worker refuses force_token while one is, so the
+        last budget token (the pending one, if any) goes through plain `next` before
+        the close is forced. Once the budget is inactive, decoding falls through to
+        uncapped speculative rounds for the rest of the reply."""
         self.last_spec = (0, 0, 0)
         self.call(op="begin", stop=list(self.eos), **sampling)
-        emitted = 0
+        emitted = rounds = accepted = drafted = 0
+        use_spec = self.spec_k > 0 and allow_spec
+
+        def spec_round(cap):
+            nonlocal rounds, accepted, drafted
+            msg = self.call(op="next_spec", max=cap)
+            toks, cons = msg["toks"], msg["consumed"]
+            for tok, c in zip(toks, cons):
+                if c:
+                    self.tokens.append(tok)
+            rounds += 1
+            accepted += msg.get("accepted", 0)
+            drafted += msg.get("drafted", 0)
+            self.last_spec = (rounds, accepted, drafted)
+            return list(zip(toks, cons))
+
         if reasoning_budget is not None:
             while emitted < max_tokens:
                 force = reasoning_budget()
-                msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
-                if msg["consumed"]:
-                    self.tokens.append(msg["tok"])
-                emitted += 1
-                yield msg["tok"], msg["consumed"]
-                if not msg["consumed"]:
-                    return
+                left = budget_left() if budget_left is not None else 0
+                if use_spec and force is None and left >= 2:
+                    for tok, c in spec_round(min(max_tokens - emitted, left - 1)):
+                        emitted += 1
+                        yield tok, c
+                        if not c:
+                            return
+                else:
+                    msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
+                    if msg["consumed"]:
+                        self.tokens.append(msg["tok"])
+                    emitted += 1
+                    yield msg["tok"], msg["consumed"]
+                    if not msg["consumed"]:
+                        return
                 if budget_active is not None and not budget_active():
                     break
-        if self.spec_k > 0 and allow_spec:
-            rounds = accepted = drafted = 0
+        if use_spec:
             while emitted < max_tokens:
-                msg = self.call(op="next_spec", max=max_tokens - emitted)
-                toks, cons = msg["toks"], msg["consumed"]
-                for tok, c in zip(toks, cons):
-                    if c:
-                        self.tokens.append(tok)
-                rounds += 1
-                accepted += msg.get("accepted", 0)
-                drafted += msg.get("drafted", 0)
-                self.last_spec = (rounds, accepted, drafted)
-                for tok, c in zip(toks, cons):
+                for tok, c in spec_round(max_tokens - emitted):
                     emitted += 1
-                    item = (tok, True) if reasoning_budget is not None else tok
-                    yield item
+                    yield (tok, c) if reasoning_budget is not None else tok
                     if not c:
                         return
         else:
@@ -1749,7 +1766,8 @@ class Model:
                 t1 = time.time()
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
                                  reasoning_budget=force_token if budget is not None else None,
-                                 budget_active=(lambda: budget["active"]) if budget is not None else None)
+                                 budget_active=(lambda: budget["active"]) if budget is not None else None,
+                                 budget_left=(lambda: budget["left"]) if budget is not None else None)
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
