@@ -602,12 +602,24 @@ class Engine:
                 self.tokens = []
                 self.active = {}
 
-    def generate(self, max_tokens, sampling, allow_spec=True):
+    def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None):
         """Yield generated token ids. A stop token is yielded last, not consumed;
-        the caller may stop iterating at any point."""
+        the caller may stop iterating at any point.
+
+        With reasoning_budget (a zero-arg callable returning None or a token id to
+        force) decoding is plain `next` only and each item is (token id, consumed)."""
         self.last_spec = (0, 0, 0)
         self.call(op="begin", stop=list(self.eos), **sampling)
-        if self.spec_k > 0 and allow_spec:
+        if reasoning_budget is not None:
+            for _ in range(max_tokens):
+                force = reasoning_budget()
+                msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
+                if msg["consumed"]:
+                    self.tokens.append(msg["tok"])
+                yield msg["tok"], msg["consumed"]
+                if not msg["consumed"]:
+                    return
+        elif self.spec_k > 0 and allow_spec:
             emitted = rounds = accepted = drafted = 0
             while emitted < max_tokens:
                 msg = self.call(op="next_spec", max=max_tokens - emitted)
@@ -1649,8 +1661,12 @@ class Model:
         return split, sys_split, query_split
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
-            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None):
-        """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
+            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
+            reasoning_budget=None):
+        """Yield (delta_text, finish) pieces; holds the engine lock throughout.
+
+        reasoning_budget is None or (remaining_tokens, close_token_id); while it is
+        active, consumed samples are charged and the close token is forced at zero."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
@@ -1658,6 +1674,14 @@ class Model:
         if isinstance(stops, str):
             stops = [stops]
         e = self.engine
+        budget = None
+        close_text = "</think" + ">"
+        if reasoning_budget is not None and not ephemeral:
+            left, close_id = reasoning_budget
+            budget = {"active": True, "left": int(left)}
+
+            def force_token():
+                return close_id if budget["active"] and budget["left"] <= 0 else None
         with e.lock:
             t0 = time.time()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
@@ -1670,18 +1694,33 @@ class Model:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
                                 query_split=query_split, progress_cb=on_progress, images=images)
                 t1 = time.time()
-                gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
+                gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
+                                 reasoning_budget=force_token if budget is not None else None)
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             try:
-                for tok in gen:
+                for item in gen:
+                    tok, consumed = item if budget is not None else (item, True)
                     if t1 is None:
                         t1 = time.time()
                     if tok in self.eos:
                         finish = "stop"
                         break
+                    if not consumed:
+                        break
                     out.append(tok)
+                    force_close = budget is not None and budget["active"] and budget["left"] <= 0
+                    if force_close:
+                        # Emit the marker even when the pending decode window cannot
+                        # render it, and drop that window so it cannot repeat bytes.
+                        budget["active"] = False
+                        pre = rd = len(out)
+                        text += close_text
+                        yield close_text, None
+                        continue
+                    if budget is not None and budget["active"]:
+                        budget["left"] -= 1
                     prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
                     cur = self.tok.decode(out[pre:], skip_special_tokens=skip_special_tokens)
                     if len(cur) <= len(prev) or cur.endswith("\ufffd"):
@@ -1694,6 +1733,9 @@ class Model:
                         yield full[len(text):cut], None
                         finish = "stop"
                         break
+                    if budget is not None and budget["active"] and (
+                            close_text in full[max(0, len(text) - len(close_text) + 1):]):
+                        budget["active"] = False
                     yield delta, None
                     text = full
             finally:
