@@ -129,6 +129,14 @@ class Engine:
         hello = self.read()
         if not hello.get("ready"):
             raise RuntimeError(f"engine failed to start: {hello}")
+        # Any future engine protocol feature the server depends on: add a key under
+        # caps in src/serve.cpp and check it here the same way.
+        if not (hello.get("caps") or {}).get("force_token"):
+            self.p.kill()
+            self.p.wait()
+            raise RuntimeError(
+                f"engine binary {engine} is stale: it lacks force_token support (reasoning budget). "
+                f"Rebuild with: make -j$(nproc)")
         self.capacity = hello["capacity"]
         self.vocab = hello.get("vocab", 0)
         self.spec_k = int(hello.get("spec_k", 0))
@@ -603,25 +611,32 @@ class Engine:
                 self.tokens = []
                 self.active = {}
 
-    def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None):
+    def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None,
+                 budget_active=None):
         """Yield generated token ids. A stop token is yielded last, not consumed;
         the caller may stop iterating at any point.
 
         With reasoning_budget (a zero-arg callable returning None or a token id to
-        force) decoding is plain `next` only and each item is (token id, consumed)."""
+        force) every item is (token id, consumed). Decoding stays on plain `next`
+        while budget_active (a zero-arg callable) is true, then falls through to
+        speculative decoding for the rest of the reply."""
         self.last_spec = (0, 0, 0)
         self.call(op="begin", stop=list(self.eos), **sampling)
+        emitted = 0
         if reasoning_budget is not None:
-            for _ in range(max_tokens):
+            while emitted < max_tokens:
                 force = reasoning_budget()
                 msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
                 if msg["consumed"]:
                     self.tokens.append(msg["tok"])
+                emitted += 1
                 yield msg["tok"], msg["consumed"]
                 if not msg["consumed"]:
                     return
-        elif self.spec_k > 0 and allow_spec:
-            emitted = rounds = accepted = drafted = 0
+                if budget_active is not None and not budget_active():
+                    break
+        if self.spec_k > 0 and allow_spec:
+            rounds = accepted = drafted = 0
             while emitted < max_tokens:
                 msg = self.call(op="next_spec", max=max_tokens - emitted)
                 toks, cons = msg["toks"], msg["consumed"]
@@ -634,15 +649,18 @@ class Engine:
                 self.last_spec = (rounds, accepted, drafted)
                 for tok, c in zip(toks, cons):
                     emitted += 1
-                    yield tok
+                    item = (tok, True) if reasoning_budget is not None else tok
+                    yield item
                     if not c:
                         return
         else:
-            for _ in range(max_tokens):
+            while emitted < max_tokens:
                 msg = self.call(op="next")
                 if msg["consumed"]:
                     self.tokens.append(msg["tok"])
-                yield msg["tok"]
+                emitted += 1
+                item = (msg["tok"], msg["consumed"]) if reasoning_budget is not None else msg["tok"]
+                yield item
                 if not msg["consumed"]:
                     return
 
@@ -1730,7 +1748,8 @@ class Model:
                                 query_split=query_split, progress_cb=on_progress, images=images)
                 t1 = time.time()
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
-                                 reasoning_budget=force_token if budget is not None else None)
+                                 reasoning_budget=force_token if budget is not None else None,
+                                 budget_active=(lambda: budget["active"]) if budget is not None else None)
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0

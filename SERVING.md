@@ -54,7 +54,9 @@ Set the top-level `/v1/chat/completions` JSON field `"reasoning_budget_tokens": 
 
 Finite budgets only support the first Qwen4 prompt-opened block and the canonical close from the loaded tokenizer. Explicit finite budgets on unsupported or ephemeral utility requests are rejected; ephemeral requests do not inherit a finite server default. A finite CLI budget is unsupported for non-Qwen4 models. Raw completions and the standalone engine CLI are unaffected.
 
-Finite active requests use ordinary decoding rather than speculative decoding. The close consumes a completion token, so leave enough `max_completion_tokens` for the close and an answer. EOS, a user stop, or capacity can end generation first, and an answer is not guaranteed.
+While the thinking block is open, decoding is plain (`next`, no speculative decoding); once the close token is committed, speculative decoding resumes for the answer when stops do not disable it. The close consumes a completion token, so leave enough `max_completion_tokens` for the close and an answer. EOS, a user stop, or capacity can end generation first, and an answer is not guaranteed.
+
+`serve.py` checks a `caps` handshake with the engine at startup, so rebuild `build/engine` with `make -j$(nproc)` after pulling; a stale binary makes the server refuse to start.
 
 ---
 
