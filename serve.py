@@ -130,6 +130,7 @@ class Engine:
         if not hello.get("ready"):
             raise RuntimeError(f"engine failed to start: {hello}")
         self.capacity = hello["capacity"]
+        self.vocab = hello.get("vocab", 0)
         self.spec_k = int(hello.get("spec_k", 0))
         self.vision = bool(hello.get("vision", False))
         self.eos = tuple(eos)
@@ -1024,6 +1025,9 @@ class Model:
         tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
         self.template = env.from_string(tmpl_src)
         self.name = args.name or default_name
+        self.reasoning_budget = getattr(args, "reasoning_budget", -1)
+        if self.reasoning_budget >= 0 and not self.is_qwen4:
+            raise ValueError("--reasoning-budget requires a Qwen4 model")
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
         spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
@@ -1315,8 +1319,39 @@ class Model:
         keys, spans = self._encode_with_sentinels(prompt, sentinels)
         return prompt, keys, spans, msgs_sub, sentinels
 
-    def prepare_chat(self, body, ephemeral=False):
-        tkw = self.template_kwargs(body, ephemeral=ephemeral)
+    def chat_reasoning_budget(self, body, ephemeral):
+        cap = body.get("reasoning_budget_tokens", -1 if ephemeral else self.reasoning_budget)
+        if type(cap) is not int or cap < -1:
+            raise ValueError("reasoning_budget_tokens must be an integer >= -1")
+        if cap >= 0 and (ephemeral or not self.is_qwen4):
+            raise ValueError("reasoning_budget_tokens requires a non-ephemeral Qwen4 chat request")
+        return cap
+
+    def reasoning_close_token(self, prompt, ids, tkw):
+        thinking_off = tkw.get("enable_thinking") is False or tkw.get("reasoning_effort") == "off"
+        if thinking_off:
+            if prompt.endswith(("<think>", "<think>\n")):
+                raise ValueError("Qwen4 template opens a thinking block with thinking disabled")
+            return None
+        opener = "<|im_start|>assistant\n<think>"
+        if not prompt.endswith((opener, opener + "\n")):
+            raise ValueError("reasoning_budget_tokens requires a Qwen4 assistant thinking prefix")
+        encode = lambda text: self.tok.encode(text, add_special_tokens=False).ids
+        open_ids, close_ids = encode("<think>"), encode("</think>")
+        if (len(open_ids) != 1 or len(close_ids) != 1 or open_ids == close_ids
+                or not all(0 <= tok < self.engine.vocab for tok in open_ids + close_ids)
+                or close_ids[0] in self.eos
+                or self.tok.decode(open_ids, skip_special_tokens=False) != "<think>"
+                or self.tok.decode(close_ids, skip_special_tokens=False) != "</think>"):
+            raise ValueError("reasoning_budget_tokens requires single-token Qwen4 thinking markers")
+        tail = open_ids + (encode("\n") if prompt.endswith("\n") else [])
+        if ids[-len(tail):] != tail:
+            raise ValueError("Qwen4 assistant thinking prefix does not end in the expected tokens")
+        return close_ids[0]
+
+    def prepare_chat(self, body, ephemeral=False, *, tkw=None):
+        if tkw is None:
+            tkw = self.template_kwargs(body, ephemeral=ephemeral)
         preserve = tkw.pop("preserve_thinking", True) if self.is_inkling else True
         msgs = normalize_messages(body["messages"])
         if self.is_inkling and not preserve:
@@ -1868,7 +1903,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_locked(self, body, ephemeral):
         m = self.model
-        prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral)
+        cap = m.chat_reasoning_budget(body, ephemeral)
+        tkw = m.template_kwargs(body, ephemeral=ephemeral) if cap >= 0 else None
+        prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral, tkw=tkw)
+        budget = None
+        if cap >= 0:
+            close_token = m.reasoning_close_token(prompt, ids, tkw)
+            if close_token is not None:
+                budget = (cap, close_token)
         comp_ctx = (prep_ctx[2], prep_ctx[3])
         thinking = prompt.endswith(("<think>\n", "<think>"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
@@ -1943,7 +1985,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                 query_split=query_split, ephemeral=ephemeral,
-                                on_progress=on_progress, images=images, comp_ctx=comp_ctx):
+                                on_progress=on_progress, images=images, comp_ctx=comp_ctx,
+                                reasoning_budget=budget):
             text += delta
             if fin:
                 finish = fin
@@ -2065,6 +2108,8 @@ def main():
     ap.add_argument("--capacity", type=int, default=204800)
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
+    ap.add_argument("--reasoning-budget", type=int, default=-1,
+                    help="Limit generated reasoning tokens on Qwen4 chat requests (-1 is unlimited)")
     ap.add_argument("--no-thinking", action="store_true",
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
@@ -2096,6 +2141,8 @@ def main():
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
     args = ap.parse_args()
+    if args.reasoning_budget < -1:
+        ap.error("--reasoning-budget must be >= -1")
     try:
         os.nice(10)
     except OSError:
