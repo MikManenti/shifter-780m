@@ -2220,8 +2220,11 @@ def main():
                          "queueing behind it; the stopped request gets a request_superseded error. "
                          "Meant for one interactive user whose client does not close abandoned streams")
     ap.add_argument("--preempt-chunk", type=int, default=FEED_CHUNK,
-                    help="Tokens per engine feed call while --preempt is on: smaller cancels sooner, "
-                         "larger prefills faster (chunked feeds carry per-call overhead; default 4096)")
+                    help="Tokens per engine feed call while --preempt is on (default 4096). "
+                         "Trade-off: cancel wait is roughly N divided by prefill speed (4096 ~= 7 s "
+                         "at ~650 tok/s), while each extra feed call costs ~5-10%% prefill throughput "
+                         "on iGPUs; prefer a larger N (e.g. 8192) when long prefills are much more "
+                         "common than cancels")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
