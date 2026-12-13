@@ -211,6 +211,16 @@ class TestAbortRecovery(unittest.TestCase):
         expected_chunks = -(-len(prompt) // serve.FEED_CHUNK)  # ceil
         self.assertEqual(len(recorded), expected_chunks)
 
+    def test_custom_preempt_chunk_size(self):
+        # --preempt-chunk tunes the cancellation granularity vs feed overhead.
+        self.e.preempt = True
+        self.e.preempt_chunk = 1000
+        recorded = []
+        self.e._feed_slice = lambda p, s, en, images=None: recorded.append((s, en))
+        prompt = list(range(2500))
+        self.e._feed_range(prompt, 0, len(prompt))
+        self.assertEqual(recorded, [(0, 1000), (1000, 2000), (2000, 2500)])
+
     def test_prefill_preemption_rewinds_to_older_snapshot(self):
         # No checkpoint is taken in the preempted prepare, but the previous
         # prompt's rewind point lies along the new prompt: keep it, do not reset.

@@ -127,8 +127,9 @@ def prefix_key(model_fp, tokens):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS, preempt=False):
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS, preempt=False, preempt_chunk=FEED_CHUNK):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
+        self.preempt_chunk = max(1, int(preempt_chunk))  # --preempt-chunk: tokens per feed call while preempting
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
             cmd += ["--draft", draft]
@@ -436,7 +437,7 @@ class Engine:
         range goes in a single feed call: chunking costs ~30% prefill
         throughput on the iGPU. Chunk boundaries never split an image span."""
         pos = start
-        chunk = FEED_CHUNK if self.preempt else end - start
+        chunk = self.preempt_chunk if self.preempt else end - start
         while pos < end:
             stop = min(pos + chunk, end)
             if stop < end:
@@ -1151,7 +1152,8 @@ class Model:
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
-                             preempt=getattr(args, "preempt", False))
+                             preempt=getattr(args, "preempt", False),
+                             preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -2217,6 +2219,9 @@ def main():
                     help="A newer chat request stops the one in flight (prefill or decode) instead of "
                          "queueing behind it; the stopped request gets a request_superseded error. "
                          "Meant for one interactive user whose client does not close abandoned streams")
+    ap.add_argument("--preempt-chunk", type=int, default=FEED_CHUNK,
+                    help="Tokens per engine feed call while --preempt is on: smaller cancels sooner, "
+                         "larger prefills faster (chunked feeds carry per-call overhead; default 4096)")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
