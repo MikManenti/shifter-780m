@@ -3,13 +3,16 @@
 Uses a simulated stdio worker that models engine state as a token list plus
 snapshot slots, so no GPU or model file is needed.
 """
+import io
 import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import compaction  # noqa: E402
 import serve
 
 FAKE_ENGINE = r'''
@@ -186,6 +189,96 @@ class TestAbortRecovery(unittest.TestCase):
         # and must be extended past it.
         self.assertEqual(recorded[0], (0, serve.FEED_CHUNK + 204))
         self.assertEqual(recorded[1][0], serve.FEED_CHUNK + 204)
+
+    def test_prefill_preemption_rewinds_to_older_snapshot(self):
+        # No checkpoint is taken in the preempted prepare, but the previous
+        # prompt's rewind point lies along the new prompt: keep it, do not reset.
+        p1 = list(range(100, 400))
+        self.e.prepare(p1)
+        answer = [7, 8, 9]
+        self.e.call(op="feed", ids=answer)
+        self.e.tokens = p1 + answer
+        self.e.active = {}  # only the end-of-prompt rewind point is left
+        p2 = p1 + answer + list(range(1000, 1000 + 2 * serve.FEED_CHUNK))
+        n = {"calls": 0}
+
+        def preempted():
+            n["calls"] += 1
+            return n["calls"] >= 1  # superseded after the first feed chunk
+
+        with self.assertRaises(serve.Preempted):
+            self.e.prepare(p2, preempted=preempted)
+        self.assertEqual(self.e.tokens, p1)
+        self.assertEqual(self.e.call(op="info")["pos"], len(p1))
+        self.assertIsNone(self.e.prompt_snapshot)
+        # the next request continues from the rewind point, not from scratch
+        self.assertEqual(self.e.prepare(p2), len(p2) - len(p1))
+        self.assertEqual(self.e.last_cache, "live@%d" % len(p1))
+
+
+class TestPreemptedHTTP(unittest.TestCase):
+    """A superseded request gets an answer instead of a silent keep-alive hang."""
+
+    def _handler(self, stream, preempt=True, seen=None):
+        def run(*a, serial=None, **k):
+            if seen is not None:
+                seen.append(serial)
+            yield "partial", None
+            yield "", None if serial is not None else "stop"  # finish None = superseded
+
+        model = types.SimpleNamespace(
+            name="stub",
+            is_inkling=False,
+            engine=types.SimpleNamespace(begin_fg_wait=lambda: 1, end_fg_wait=lambda: None,
+                                         capacity=4096, preempt=preempt),
+            prepare_chat=lambda body, ephemeral=False: ("hi", [1, 2], [], ({}, {}, None, 0)),
+            compute_splits=lambda body, ids, prep_ctx=None: (None, None, None, None),
+            run=run,
+            stats={"prompt_tokens": 2, "original_prompt_tokens": 2, "effective_prompt_tokens": 2,
+                   "prefilled": 2, "prefill_s": 0.01, "cache": "miss", "decode_s": 0.02,
+                   "tok_s": 50.0, "spec_str": "", "completion_tokens": 1, "cached_tokens": 0},
+            compaction_config=compaction.CompactionConfig(mode="off"),
+            _count_text_tokens=lambda s: 0,
+            template_kwargs=lambda *a, **k: {},
+            notify_turn_finished=lambda *a, **k: None,
+        )
+        body = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
+        data = json.dumps(body).encode()
+        h = serve.Handler.__new__(serve.Handler)
+        h.path = "/v1/chat/completions"
+        h.requestline = "POST /v1/chat/completions HTTP/1.1"
+        h.request_version = "HTTP/1.1"
+        h.command = "POST"
+        h.client_address = ("127.0.0.1", 51000)
+        h.log_message = lambda *a: None
+        h.headers = {"Content-Length": str(len(data))}
+        h.rfile = io.BytesIO(data)
+        h.wfile = io.BytesIO()
+        h.model = model
+        return h
+
+    def test_stream_gets_sse_error_and_terminating_chunk(self):
+        h = self._handler(stream=True)
+        h.do_POST()
+        out = h.wfile.getvalue()
+        self.assertTrue(out.startswith(b"HTTP/1.1 200"))
+        self.assertIn(b'"type": "request_superseded"', out)
+        self.assertNotIn(b"[DONE]", out)
+        self.assertTrue(out.endswith(b"0\r\n\r\n"))
+
+    def test_non_stream_gets_409(self):
+        h = self._handler(stream=False)
+        h.do_POST()
+        out = h.wfile.getvalue()
+        self.assertTrue(out.startswith(b"HTTP/1.1 409"))
+        self.assertIn(b"request_superseded", out)
+
+    def test_without_preempt_flag_requests_are_not_preemptible(self):
+        seen = []
+        h = self._handler(stream=False, preempt=False, seen=seen)
+        h.do_POST()
+        self.assertEqual(seen, [None])
+        self.assertTrue(h.wfile.getvalue().startswith(b"HTTP/1.1 200"))
 
 
 if __name__ == "__main__":

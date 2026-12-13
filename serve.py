@@ -58,11 +58,12 @@ PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
 ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
-ACTIVE_PREU_SLOT = PIN_SLOTS + 7  # state-only snapshot before the last user message
+ACTIVE_PREU_SLOT = PIN_SLOTS + 8  # state-only snapshot before the last user message
 EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 CAND_SLOT = PIN_SLOTS + 4
 FG_SAVE_SLOT = PIN_SLOTS + 5
-PROMPT_SAVE_SLOT = PIN_SLOTS + 6  # state-only rewind point at end-of-prompt (abort recovery)
+PROMPT_SAVE_SLOT = PIN_SLOTS + 9  # state-only rewind point at end-of-prompt (abort recovery)
+# Slots +6/+7 are left free for the parked-conversation slots of PR #23.
 FEED_CHUNK = 4096          # max tokens per engine feed call, so long prefills stay preemptible
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
@@ -126,7 +127,8 @@ def prefix_key(model_fp, tokens):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS, preempt=False):
+        self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
         if draft:
             cmd += ["--draft", draft]
@@ -196,6 +198,7 @@ class Engine:
         self.call(op="reset")
         self.tokens = []
         self.active = {}
+        self.prompt_snapshot = None  # the end-of-prompt rewind point died with the state
         self.live_owner = "active"
 
     def _start_progress(self, prompt_tokens, cached_tokens, cache_label, progress_cb=None):
@@ -593,16 +596,25 @@ class Engine:
                 fed += len(prompt) - done
             completed = True
         except Preempted:
-            # A newer request superseded this one. Keep whatever cache state is
-            # still consistent (the latest checkpoint, or older snapshots along
-            # the same prefix) and let the newer request start immediately.
+            # A newer request superseded this one. The KV over prompt[:done] is
+            # consistent, so any snapshot taken along that prefix (a checkpoint of
+            # this prepare, an older `active` one, or the previous end-of-prompt
+            # rewind point) is still valid: rewind to the longest one, so the next
+            # request (often this conversation, edited) does not prefill it all again.
+            cands = [(s, t) for s, t in self.active.items()]
             if last_ck is not None:
-                slot, toks = last_ck
-                if self.call(op="restore", slot=slot).get("ok"):
-                    self.tokens = list(toks)
-                    self.active = {s: t for s, t in self.active.items() if len(t) <= len(toks)}
-                    self.prompt_snapshot = None
-                    raise
+                cands.append(last_ck)
+            if self.prompt_snapshot is not None:
+                cands.append((PROMPT_SAVE_SLOT, self.prompt_snapshot))
+            for slot, toks in sorted(cands, key=lambda c: len(c[1]), reverse=True):
+                if 0 < len(toks) <= done and prompt[:len(toks)] == toks:
+                    if self.call(op="restore", slot=slot).get("ok"):
+                        self.tokens = list(toks)
+                        self.active = {s: t for s, t in self.active.items()
+                                       if len(t) <= len(toks) and prompt[:len(t)] == t}
+                        self.prompt_snapshot = None
+                        sys.stderr.write(f"chat: preempted during prefill, rewound to {len(toks)} tokens\n")
+                        raise
             self.call(op="reset")
             self.tokens = []
             self.active = {}
@@ -637,6 +649,7 @@ class Engine:
             self.call(op="reset")
             self.tokens = []
             self.active = {}
+            self.prompt_snapshot = None
 
     def run_ephemeral(self, prompt, max_tokens, sampling, allow_spec=True, progress_cb=None, images=None):
         """Run a one-shot utility request (e.g. session title) without caching it
@@ -1135,7 +1148,8 @@ class Model:
         self._compaction_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
-                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             preempt=getattr(args, "preempt", False))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -1859,6 +1873,8 @@ class Model:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     model: Model = None
+    _stream_open = False   # a chunked response is in progress
+    _responded = False     # a complete response (stream or JSON) was already sent
 
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
@@ -1870,6 +1886,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+        self._responded = True
+
+    def _send_error(self, code, message, type_):
+        """Answer a failed request: JSON, or an SSE error event plus the
+        terminating chunk when a chunked stream is already in progress."""
+        obj = {"error": {"message": message, "type": type_}}
+        if self._stream_open:
+            # A second status line would corrupt the chunked body already sent.
+            try:
+                self.sse(obj)
+                self.wfile.write(b"0\r\n\r\n")  # terminating chunk, no [DONE] sentinel
+                self.wfile.flush()
+            except (ClientGone, OSError):
+                pass  # the client is gone; nobody is left to tell
+        elif not self._responded:
+            try:
+                self.send_json(code, obj)
+            except OSError:
+                pass  # the client is gone; nobody is left to tell
+        else:
+            sys.stderr.write("chat: error after the response was already sent\n")
 
     def do_GET(self):
         if self.path.rstrip("/") == "/v1/models":
@@ -1894,7 +1931,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
         except Preempted:
+            # Answer the superseded request (an SSE error event if its stream is
+            # open) so its client does not wait on a keep-alive connection.
             sys.stderr.write("chat: preempted by a newer request\n")
+            self._send_error(409, "request superseded by a newer request", "request_superseded")
         except ClientGone:
             # Client switched sessions/reloaded mid-stream; generation stops and the
             # engine is rolled back to the prompt state, so nothing to report.
@@ -1902,15 +1942,9 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionError):
             pass  # client hung up; the connection is gone, nothing left to report
         except (ValueError, KeyError, TypeError) as e:
-            try:
-                self.send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
-            except OSError:
-                pass
+            self._send_error(400, str(e), "invalid_request_error")
         except Exception as e:  # engine failure
-            try:
-                self.send_json(500, {"error": {"message": str(e), "type": "server_error"}})
-            except OSError:
-                pass
+            self._send_error(500, str(e), "server_error")
 
     def sse(self, obj):
         data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
@@ -1921,6 +1955,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientGone from e
 
     def start_stream(self):
+        self._stream_open = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -1928,6 +1963,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def end_stream(self):
+        self._stream_open = False
+        self._responded = True
         try:
             self.wfile.write(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
             self.wfile.flush()
@@ -1958,7 +1995,9 @@ class Handler(BaseHTTPRequestHandler):
         ephemeral = is_ephemeral_request(body)
         serial = m.engine.begin_fg_wait() if not ephemeral else None
         try:
-            self._chat_locked(body, ephemeral, serial)
+            # Only with --preempt does a newer request stop this one; otherwise
+            # requests queue as before (several clients may share the server).
+            self._chat_locked(body, ephemeral, serial if m.engine.preempt else None)
         finally:
             if not ephemeral:
                 m.engine.end_fg_wait()
@@ -2004,8 +2043,7 @@ class Handler(BaseHTTPRequestHandler):
                             field = "reasoning_content" if kind == "reasoning" else "content"
                             self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
             if finish is None:
-                sys.stderr.write("chat: preempted by a newer request\n")
-                return
+                raise Preempted
             for kind, piece in ip.finalize():
                 if stream and piece:
                     field = "reasoning_content" if kind == "reasoning" else "content"
@@ -2076,13 +2114,7 @@ class Handler(BaseHTTPRequestHandler):
                     sent_content += safe
                     held = held[len(safe):]
         if finish is None:
-            sys.stderr.write("chat: preempted by a newer request\n")
-            if stream:
-                try:
-                    self.end_stream()
-                except (ClientGone, OSError):
-                    pass
-            return
+            raise Preempted
         reasoning, content = "", text
         if thinking:
             if "</think>" in text:
@@ -2179,6 +2211,10 @@ def main():
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
                     help="Strip <think> blocks from earlier turns (default keeps them for KV cache reuse)")
+    ap.add_argument("--preempt", action="store_true",
+                    help="A newer chat request stops the one in flight (prefill or decode) instead of "
+                         "queueing behind it; the stopped request gets a request_superseded error. "
+                         "Meant for one interactive user whose client does not close abandoned streams")
     ap.add_argument("--spec-k", type=int, default=None,
                     help="Speculative draft tokens per step (0 to disable; defaults to 7 with --draft, else 3)")
     ap.add_argument("--mtp-vocab", type=int, default=None,
