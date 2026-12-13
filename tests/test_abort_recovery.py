@@ -142,6 +142,7 @@ class TestAbortRecovery(unittest.TestCase):
         # Regression: chunked feeds must keep the cumulative progress base in
         # sync, or the prefill display freezes at the first chunk boundary.
         prompt = list(range(100, 100 + 2 * serve.FEED_CHUNK + 100))
+        self.e.preempt = True
         self.e._start_progress(len(prompt), 0, "miss")
         self.e._feed_range(prompt, 0, len(prompt))
         self.assertEqual(self.e._progress_ctx["base"], len(prompt))
@@ -149,6 +150,7 @@ class TestAbortRecovery(unittest.TestCase):
 
     def test_prefill_preemption_without_checkpoint_resets(self):
         prompt = list(range(100, 100 + 2 * serve.FEED_CHUNK + 100))
+        self.e.preempt = True
         n = {"calls": 0}
 
         def preempted():
@@ -164,6 +166,7 @@ class TestAbortRecovery(unittest.TestCase):
     def test_prefill_preemption_restores_last_checkpoint(self):
         prompt = list(range(100, 100 + 2 * serve.FEED_CHUNK + 100))
         split = serve.FEED_CHUNK
+        self.e.preempt = True
         n = {"calls": 0}
 
         def preempted():
@@ -181,6 +184,7 @@ class TestAbortRecovery(unittest.TestCase):
     def test_feed_range_does_not_split_images(self):
         recorded = []
         self.e._feed_slice = lambda p, s, en, images=None: recorded.append((s, en))
+        self.e.preempt = True
         prompt = list(range(3 * serve.FEED_CHUNK))
         images = [{"offset": serve.FEED_CHUNK - 96, "n_vis": 300,
                    "width": 8, "height": 8, "rgb_b64": ""}]
@@ -189,6 +193,23 @@ class TestAbortRecovery(unittest.TestCase):
         # and must be extended past it.
         self.assertEqual(recorded[0], (0, serve.FEED_CHUNK + 204))
         self.assertEqual(recorded[1][0], serve.FEED_CHUNK + 204)
+
+    def test_no_chunking_without_preempt(self):
+        # Regression: chunked feeds cost ~30% prefill throughput on the iGPU,
+        # so without --preempt the prefill goes in a single feed call.
+        prompt = list(range(100, 100 + 2 * serve.FEED_CHUNK + 100))
+        recorded = []
+        self.e._feed_slice = lambda p, s, en, images=None: recorded.append((s, en))
+        self.e.prepare(prompt)
+        self.assertEqual(recorded, [(0, len(prompt))])
+        self.e.preempt = True
+        self.e.call(op="reset")
+        self.e.tokens = []
+        self.e.active = {}
+        recorded.clear()
+        self.e.prepare(prompt)
+        expected_chunks = -(-len(prompt) // serve.FEED_CHUNK)  # ceil
+        self.assertEqual(len(recorded), expected_chunks)
 
     def test_prefill_preemption_rewinds_to_older_snapshot(self):
         # No checkpoint is taken in the preempted prepare, but the previous
@@ -200,6 +221,7 @@ class TestAbortRecovery(unittest.TestCase):
         self.e.tokens = p1 + answer
         self.e.active = {}  # only the end-of-prompt rewind point is left
         p2 = p1 + answer + list(range(1000, 1000 + 2 * serve.FEED_CHUNK))
+        self.e.preempt = True
         n = {"calls": 0}
 
         def preempted():

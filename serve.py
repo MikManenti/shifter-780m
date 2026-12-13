@@ -431,12 +431,14 @@ class Engine:
         return self.call(op="feed", ids=ids)
 
     def _feed_range(self, prompt, start, end, images=None, preempted=None, base=0):
-        """Feed [start, end) in FEED_CHUNK-sized calls so a newer request can
-        preempt a long prefill between chunks. Chunk boundaries never split an
-        image span."""
+        """Feed [start, end) so a newer request can preempt a long prefill
+        between chunks (only with --preempt). Without preemption the whole
+        range goes in a single feed call: chunking costs ~30% prefill
+        throughput on the iGPU. Chunk boundaries never split an image span."""
         pos = start
+        chunk = FEED_CHUNK if self.preempt else end - start
         while pos < end:
-            stop = min(pos + FEED_CHUNK, end)
+            stop = min(pos + chunk, end)
             if stop < end:
                 for im in (images or ()):
                     s1 = im["offset"] + im["n_vis"]
