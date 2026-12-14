@@ -2060,10 +2060,12 @@ def main():
         pass
     sys.stderr.write(f"starting server on {_http_url(args.host, args.port)} (loading model)\n")
     sys.stderr.flush()
+    tLoad = time.time()
     Handler.model = Model(args)
+    loadSec = time.time() - tLoad
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = _http_url(args.host, srv.server_address[1])
-    sys.stderr.write(f"serving {Handler.model.name} on {url} (port {srv.server_address[1]})\n")
+    sys.stderr.write(f"serving {Handler.model.name} on {url} (port {srv.server_address[1]}) in {loadSec:.1f} s\n")
     sys.stderr.flush()
     srv.serve_forever()
 
