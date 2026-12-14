@@ -272,7 +272,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
         throw sq::Error("GGUF experts: hidden and expert sizes must be multiples of 32, at most 2048");
       pipe_["q8b"] = mk("quant_q8b", sizeof(Q8bPush), {0u});
       pipe_["q8b_sw"] = mk("quant_q8b", sizeof(Q8bPush), {1u});
-      const uint32_t iqNt = std::getenv("ENGINE_IQ_NT") ? uint32_t(std::atoi(std::getenv("ENGINE_IQ_NT"))) : 8u;
+      const uint32_t iqNt = std::getenv("ENGINE_IQ_NT") ? uint32_t(std::atoi(std::getenv("ENGINE_IQ_NT"))) : 4u;  // verify T<=MaxVerify: 4 records per decode (8 costs registers, -15% gate/up)
       for (uint32_t t : ggTypes) {
         const std::string ts = std::to_string(t);
         for (uint32_t lanes : {16u, 32u}) {
