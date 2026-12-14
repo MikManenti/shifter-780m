@@ -58,12 +58,15 @@ PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
 ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
-ACTIVE_PREU_SLOT = PIN_SLOTS + 8  # state-only snapshot before the last user message
+ACTIVE_PREU_SLOT = PIN_SLOTS + 7  # state-only snapshot before the last user message
 EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 CAND_SLOT = PIN_SLOTS + 4
 FG_SAVE_SLOT = PIN_SLOTS + 5
-PROMPT_SAVE_SLOT = PIN_SLOTS + 9  # state-only rewind point at end-of-prompt (abort recovery)
-# Slots +6/+7 are left free for the parked-conversation slots of PR #23.
+PROMPT_SAVE_SLOT = PIN_SLOTS + 6  # state-only rewind point at end-of-prompt (abort recovery)
+# Fixed slots stay below the parked-conversation slots of PR #23: it takes a
+# pair per conversation plus one spare pair growing up from PIN_SLOTS+8, so
+# +6/+7 here can never collide for any --session-slots N (same layout as
+# MikManenti's alfred-combined integration).
 FEED_CHUNK = 4096          # max tokens per engine feed call, so long prefills stay preemptible
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
