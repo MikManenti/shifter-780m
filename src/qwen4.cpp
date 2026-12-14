@@ -639,22 +639,44 @@ void Model::qwen4_upload_weights() {
 
   auto tCopy = std::chrono::steady_clock::now();
   uint64_t copiedBytes = 0;
+  // Source mmapped EXL3 shard bytes via pread(): minor-fault page-in through
+  // the mmap benchmarks ~2.4x slower than pread on this machine (~200 vs ~680
+  // MB/s), and this loop faults in the bulk of the 13.7 GiB checkpoint.
   for (auto &n : names) {
     const Placed &pl = weights_[n];
     if (const auto *sc = m.scatter(n)) {
       uint64_t cur = pl.off;
       for (const auto &chunk : *sc) {
-        gpu_.upload(arenas_[pl.arena], cur, chunk.data, chunk.size);
+        int fd;
+        std::size_t foff;
+        if (m.shard_locate(chunk.data, fd, foff))
+          gpu_.upload_stage_fd(fd, foff, arenas_[pl.arena], cur, chunk.size);
+        else
+          gpu_.upload_stage(arenas_[pl.arena], cur, chunk.data, chunk.size);
         cur += chunk.size;
         copiedBytes += chunk.size;
       }
     } else {
       auto b = m.tensor(n);
-      gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
+      int fd;
+      std::size_t foff;
+      if (m.shard_locate(b.data, fd, foff))
+        gpu_.upload_stage_fd(fd, foff, arenas_[pl.arena], pl.off, b.size);
+      else
+        gpu_.upload_stage(arenas_[pl.arena], pl.off, b.data, b.size);
       copiedBytes += b.size;
     }
   }
+  gpu_.upload_flush(); // one submit per staging fill; all arena writes land before any dispatch
   double copySec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tCopy).count();
+  uint64_t stageCpuNs = 0, stageGpuNs = 0, stageDirectNs = 0;
+  uint32_t stageFlushes = 0;
+  gpu_.upload_stats(stageCpuNs, stageGpuNs, stageDirectNs, stageFlushes);
+  if (opt_.verbose)
+    std::fprintf(stderr,
+                 "qwen4 upload: staged copy split: memcpy %.2f s, gpu %.2f s, "
+                 "direct %.2f s (%u flushes)\n",
+                 stageCpuNs / 1e9, stageGpuNs / 1e9, stageDirectNs / 1e9, stageFlushes);
   if (opt_.verbose)
     std::fprintf(stderr, "qwen4 upload: %zu tensors (%.2f GiB) uploaded in %.2f s (%.2f GiB/s)\n",
                  names.size(), copiedBytes / 1073741824.0, copySec,

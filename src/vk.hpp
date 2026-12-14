@@ -78,6 +78,22 @@ public:
 
   // Synchronous copies through a staging ring (blocking).
   void upload(const Buffer &dst, std::size_t offset, const void *src, std::size_t n);
+  // Batched upload: pack chunks into the staging buffer and issue ONE submit
+  // per flush instead of one per chunk (small-copy loads otherwise pay a full
+  // fence round trip per chunk). Call upload_flush() before any GPU work that
+  // reads the destinations; host-visible destinations memcpy directly.
+  void upload_stage(const Buffer &dst, std::size_t offset, const void *src, std::size_t n);
+  // Like upload_stage, but sources the bytes via pread() from a file descriptor
+  // (for data that lives in an mmapped file: avoids minor-fault page-in, which
+  // benchmarks ~2.4x slower than pread on this machine).
+  void upload_stage_fd(int fd, std::size_t fileOff, const Buffer &dst, std::size_t offset, std::size_t n);
+  void upload_flush();
+  // Accumulated upload_stage/upload_flush times (ns) + flush count, for load profiling.
+  // directNs covers copies that bypass staging: host-visible arenas (direct
+  // memcpy/pread) and tensors >= one staging slot (chunked upload() streaming).
+  void upload_stats(uint64_t &cpuNs, uint64_t &gpuNs, uint64_t &directNs, uint32_t &flushes) const {
+    cpuNs = stageCpuNs_; gpuNs = stageGpuNs_; directNs = stageDirectNs_; flushes = stageFlushes_;
+  }
   void download(const Buffer &src, std::size_t offset, void *dst, std::size_t n);
   void fill_zero(const Buffer &dst);
   void fill_zero_slices(const Buffer &dst, uint32_t nSlices, uint64_t sliceStride, uint64_t sliceBytes);
@@ -147,6 +163,11 @@ private:
   double tsPeriod_ = 1.0;
   VkPhysicalDeviceMemoryProperties mem_{};
   Buffer staging_;
+  struct StagedCopy { std::size_t stagingOff; Buffer dst; std::size_t dstOff; std::size_t n; };
+  std::vector<StagedCopy> staged_;
+  std::size_t stagedUsed_ = 0;
+  uint64_t stageCpuNs_ = 0, stageGpuNs_ = 0, stageDirectNs_ = 0;
+  uint32_t stageFlushes_ = 0;
   bool recording_ = false;
   uint64_t allocated_ = 0;
   Info info_;
