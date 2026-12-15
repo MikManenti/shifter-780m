@@ -272,13 +272,16 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
         throw sq::Error("GGUF experts: hidden and expert sizes must be multiples of 32, at most 2048");
       pipe_["q8b"] = mk("quant_q8b", sizeof(Q8bPush), {0u});
       pipe_["q8b_sw"] = mk("quant_q8b", sizeof(Q8bPush), {1u});
+      // gemm_iq row groups per workgroup for the experts (grid table + barrier once per 16 rows: gate/up -8%)
+      iqRep_ = std::getenv("ENGINE_IQ_REP") ? uint32_t(std::atoi(std::getenv("ENGINE_IQ_REP"))) : 4u;
       const uint32_t iqNt = std::getenv("ENGINE_IQ_NT") ? uint32_t(std::atoi(std::getenv("ENGINE_IQ_NT"))) : 4u;  // verify T<=MaxVerify: 4 records per decode (8 costs registers, -15% gate/up)
       for (uint32_t t : ggTypes) {
         const std::string ts = std::to_string(t);
         for (uint32_t lanes : {16u, 32u}) {
           // decode GEMV: 32 lanes per row (K = 2048) or 16 (K = 512); MTP verify: grouped GEMM, FP32 out
           pipe_["iq_" + ts + "_" + std::to_string(lanes)] = mk("gemv_iq", sizeof(GemvIqPush), {lanes, t, 4u});
-          pipe_["gemm_iq_" + ts + "_" + std::to_string(lanes)] = mk("gemm_iq", sizeof(GemmIqPush), {lanes, t, 0u, iqNt});
+          pipe_["gemm_iq_" + ts + "_" + std::to_string(lanes)] = mk("gemm_iq", sizeof(GemmIqPush), {lanes, t, 0u, iqNt, iqRep_});
+          pipe_["gemm_iq_" + ts + "_" + std::to_string(lanes) + "_r1"] = mk("gemm_iq", sizeof(GemmIqPush), {lanes, t, 0u, iqNt, 1u});
         }
         // prefill: FP16 WMMA grouped GEMM (gate/up; down with SwiGLU fused)
         pipe_["gemm_iqh_" + ts] = mk("gemm_iqh", sizeof(GemmIqhPush), {t, 0u});
@@ -1994,8 +1997,8 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   gpu_.barrier();
-  const uint32_t gxGu = isGgMoe ? (F / 4u) : isExl3Moe ? (F / 128u) : ((2 * F) / 4);
-  const uint32_t gxDn = isExl3Moe ? (H / 128u) : (H / 8);
+  const uint32_t gxGu = isGgMoe ? (F / 4u / iqRep_) : isExl3Moe ? (F / 128u) : ((2 * F) / 4);
+  const uint32_t gxDn = isExl3Moe ? (H / 128u) : isGgMoe ? (H / 8 / iqRep_) : (H / 8);
   GroupSmallPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"),
                     R("ind"), Tn, E, c.experts, gxGu, gxDn};
   gpu_.dispatch(pipe_["group_small"], gr, 1);
@@ -2169,7 +2172,7 @@ void Model::qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool bat
     } else {
       GemmIqPush hd{addr(hw.core), recs, outLogits, ggHeadZero_.address, ggHeadCnt_.address + uint64_t(T) * 1024u,
                     ggHeadZero_.address, 0, H, c.vocab, hw.ggmlRowBytes, Rec4k, c.vocab, 0u, 0u};
-      gpu_.dispatch(pipe_.at("gemm_iq_" + ts + "_32"), hd, c.vocab / 4u, 1u);
+      gpu_.dispatch(pipe_.at("gemm_iq_" + ts + "_32_r1"), hd, c.vocab / 4u, 1u);  // head: REP 1 is faster
     }
   } else {
     qwen4_linear("text.output_head", cur, T, outLogits, c.vocab, 0, 0, 0, batchMode, verifyMode);

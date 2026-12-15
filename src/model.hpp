@@ -283,6 +283,7 @@ private:
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
   std::unique_ptr<ple::EngramTable> pleTable_;
+  uint32_t iqRep_ = 1; // gemm_iq row groups per workgroup (ENGINE_IQ_REP)
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;

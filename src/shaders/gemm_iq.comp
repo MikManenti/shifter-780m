@@ -18,6 +18,7 @@ layout(push_constant, scalar) uniform P {
   uint K, rowsPerExpert, rowBytes, a8Stride, outStride, outOff, tm;
 } p;
 layout(constant_id = 3) const uint NT = 8; // records per weight decode
+layout(constant_id = 4) const uint REP = 1; // row groups per workgroup (amortizes grid_load + barrier)
 
 #include "ggml_dec.glsl"
 
@@ -27,7 +28,8 @@ void main() {
 
   uint lane = gl_SubgroupInvocationID;
   uint sub = lane / LANES, l = lane % LANES;
-  uint r = (gl_WorkGroupID.x * 4 + gl_SubgroupID) * (32 / LANES) + sub;
+  for (uint rep = 0; rep < REP; ++rep) {
+  uint r = ((gl_WorkGroupID.x * REP + rep) * 4 + gl_SubgroupID) * (32 / LANES) + sub;
   if (r >= p.rowsPerExpert) return;
   uint item = U32(p.tiles).v[gl_WorkGroupID.y];
   uint expert, first, n;
@@ -86,5 +88,6 @@ void main() {
         else F32(p.out_ + o * 4u).v[0] = a;
       }
     }
+  }
   }
 }
