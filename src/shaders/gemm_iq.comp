@@ -22,6 +22,31 @@ layout(constant_id = 4) const uint REP = 1; // row groups per workgroup (amortiz
 
 #include "ggml_dec.glsl"
 
+
+// Contribution of one decoded sub-block ib to the NT accumulators.
+void rec_acc(uint ib, uint nc, uint64_t rec[NT], uint wq[8], float a0, float a1, float m0, float m1, inout float acc[NT]) {
+  [[unroll]] for (uint t = 0; t < NT; ++t) {
+    if (t < nc) {
+      V4 X4 = V4(rec[t] + A8_CODES);
+      uvec4 x0 = X4.v[ib * 2u], x1 = X4.v[ib * 2u + 1u];
+      int h0 = dotPacked4x8EXT(int(wq[0]), int(x0.x)) + dotPacked4x8EXT(int(wq[1]), int(x0.y)) +
+               dotPacked4x8EXT(int(wq[2]), int(x0.z)) + dotPacked4x8EXT(int(wq[3]), int(x0.w));
+      int h1 = dotPacked4x8EXT(int(wq[4]), int(x1.x)) + dotPacked4x8EXT(int(wq[5]), int(x1.y)) +
+               dotPacked4x8EXT(int(wq[6]), int(x1.z)) + dotPacked4x8EXT(int(wq[7]), int(x1.w));
+      float sd = a0 * float(h0) + a1 * float(h1);
+      if (HAS_OFF) {
+        const int one = 0x01010101;
+        int c0 = dotPacked4x8EXT(one, int(x0.x)) + dotPacked4x8EXT(one, int(x0.y)) +
+                 dotPacked4x8EXT(one, int(x0.z)) + dotPacked4x8EXT(one, int(x0.w));
+        int c1 = dotPacked4x8EXT(one, int(x1.x)) + dotPacked4x8EXT(one, int(x1.y)) +
+                 dotPacked4x8EXT(one, int(x1.z)) + dotPacked4x8EXT(one, int(x1.w));
+        sd -= m0 * float(c0) + m1 * float(c1);
+      }
+      acc[t] += F32(rec[t]).v[ib] * sd;
+    }
+  }
+}
+
 void main() {
   grid_load(gl_LocalInvocationID.x, 128u);
   barrier();
@@ -55,30 +80,22 @@ void main() {
     }
     float acc[NT];
     [[unroll]] for (uint t = 0; t < NT; ++t) acc[t] = 0;
-    for (uint ib = l; ib < p.K / 32u; ib += LANES) {
+    // Two sub-blocks per lane decoded together (K = 2048 with 32 lanes, K = 512 with 16: exactly two),
+    // so the weight loads of both are in flight at once. Same per-record accumulation order as before.
+    uint ib = l;
+    for (; ib + LANES < p.K / 32u; ib += 2u * LANES) {
+      uint wq[8], wq2[8];
+      float a0, a1, m0, m1, b0, b1, n0, n1;
+      dec32(row + uint64_t(ib / SPB) * BLK, ib % SPB, wq, a0, a1, m0, m1);
+      dec32(row + uint64_t((ib + LANES) / SPB) * BLK, (ib + LANES) % SPB, wq2, b0, b1, n0, n1);
+      rec_acc(ib, nc, rec, wq, a0, a1, m0, m1, acc);
+      rec_acc(ib + LANES, nc, rec, wq2, b0, b1, n0, n1, acc);
+    }
+    if (ib < p.K / 32u) {
       uint wq[8];
       float a0, a1, m0, m1;
       dec32(row + uint64_t(ib / SPB) * BLK, ib % SPB, wq, a0, a1, m0, m1);
-      [[unroll]] for (uint t = 0; t < NT; ++t) {
-        if (t < nc) {
-          V4 X4 = V4(rec[t] + A8_CODES);
-          uvec4 x0 = X4.v[ib * 2u], x1 = X4.v[ib * 2u + 1u];
-          int h0 = dotPacked4x8EXT(int(wq[0]), int(x0.x)) + dotPacked4x8EXT(int(wq[1]), int(x0.y)) +
-                   dotPacked4x8EXT(int(wq[2]), int(x0.z)) + dotPacked4x8EXT(int(wq[3]), int(x0.w));
-          int h1 = dotPacked4x8EXT(int(wq[4]), int(x1.x)) + dotPacked4x8EXT(int(wq[5]), int(x1.y)) +
-                   dotPacked4x8EXT(int(wq[6]), int(x1.z)) + dotPacked4x8EXT(int(wq[7]), int(x1.w));
-          float sd = a0 * float(h0) + a1 * float(h1);
-          if (HAS_OFF) {
-            const int one = 0x01010101;
-            int c0 = dotPacked4x8EXT(one, int(x0.x)) + dotPacked4x8EXT(one, int(x0.y)) +
-                     dotPacked4x8EXT(one, int(x0.z)) + dotPacked4x8EXT(one, int(x0.w));
-            int c1 = dotPacked4x8EXT(one, int(x1.x)) + dotPacked4x8EXT(one, int(x1.y)) +
-                     dotPacked4x8EXT(one, int(x1.z)) + dotPacked4x8EXT(one, int(x1.w));
-            sd -= m0 * float(c0) + m1 * float(c1);
-          }
-          acc[t] += F32(rec[t]).v[ib] * sd;
-        }
-      }
+      rec_acc(ib, nc, rec, wq, a0, a1, m0, m1, acc);
     }
     [[unroll]] for (uint t = 0; t < NT; ++t) {
       float a = (LANES == 16u) ? subgroupClusteredAdd(acc[t], 16u) : subgroupAdd(acc[t]);
