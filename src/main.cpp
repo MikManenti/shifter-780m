@@ -486,7 +486,8 @@ int main(int argc, char **argv) try {
     auto msSince = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
     double tDraft = 0, tVerify = 0, tCommit = 0, tStep = 0;
     uint32_t nStep = 0, nVerify = 0;
-    std::map<std::string, double> verAcc;
+    std::map<std::string, double> verAcc, draftAcc;
+    uint32_t nDraft = 0;
     while (int(out.size()) < gen && m.position() < m.capacity()) {
       uint32_t rem = uint32_t(gen - int(out.size()));
       uint32_t remCap = m.capacity() - m.position();
@@ -516,6 +517,7 @@ int main(int argc, char **argv) try {
           float peak = 1.0f;
           uint32_t dtok = m.mtp_draft_greedy(cur, m.position() - 1 + d, d > 0, useShort,
                                              useConf ? &peak : nullptr);
+          if (o.timing) { for (auto &[k, v] : m.last_timing()) draftAcc[k] += v; ++nDraft; }
           if (useConf) {
             cumConf *= peak;
             float dropThr = (d == 0) ? specConf[2] : specConf[1];
@@ -563,6 +565,7 @@ int main(int argc, char **argv) try {
         }
       }
       auto tC0 = clk::now();
+      m.ple_prefetch_after_commit(batch, keep, rejected ? corr : argmax(tlogits[keep - 1]));
       m.verify_commit(batch, keep, tlogits[keep - 1], true);
       tCommit += msSince(tC0);
       totalDrafted += drafted;
@@ -576,6 +579,7 @@ int main(int argc, char **argv) try {
                  rounds, tDraft / std::max(1u, rounds), tVerify / std::max(1u, nVerify), nVerify,
                  tCommit / std::max(1u, nVerify), tStep / std::max(1u, nStep), nStep);
     for (auto &[k, v] : verAcc) std::fprintf(stderr, "   verify %-12s %8.3f ms\n", k.c_str(), v / std::max(1u, nVerify));
+    for (auto &[k, v] : draftAcc) std::fprintf(stderr, "   draft %-12s %8.3f ms\n", k.c_str(), v / std::max(1u, nDraft));
     double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
     std::fprintf(stderr, "spec decode (K=%u, vocab=%zu): %zu tokens in %.3f s (%.1f tok/s), "
                  "rounds=%u avg=%.2f tok/round accept=%u/%u (%.1f%%)\n",

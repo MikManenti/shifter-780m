@@ -13,6 +13,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -112,6 +113,10 @@ public:
   // Commit the first `keep` tokens (1 <= keep <= tokens.size()) from the last
   // verify_forward: rolls back GDN state if keep < tokens.size(), refreshes
   // MTP KV for accepted tokens, updates mtp_last_h, advances pos_ += keep.
+  // Start reading the PLE engram rows of the next round's first token in the background, before the commit
+  // (they are read from the SSD; the draft's own prefetch then finds them cached). Only a cache warm-up:
+  // a wrong guess costs one extra read, results are unchanged.
+  void ple_prefetch_after_commit(const std::vector<uint32_t> &batch, uint32_t keep, uint32_t nextTok);
   void verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
                      const std::vector<float> &finalLogits, bool mtpHasFirst = true);
   // Debug: run one layer at position() on residual x (state as it stands).
@@ -283,6 +288,7 @@ private:
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
   std::unique_ptr<ple::EngramTable> pleTable_;
+  std::future<void> pleFut_; // early PLE prefetch for the next round (after pleTable_: joined first on destruction)
   uint32_t gdnSpl_ = 4; // verify GDN recurrence: workgroups per head (ENGINE_GDN_SPL)
   uint32_t iqRep_ = 1; // gemm_iq row groups per workgroup (ENGINE_IQ_REP)
   std::unique_ptr<VisionModel> vision_;
