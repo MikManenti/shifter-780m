@@ -213,6 +213,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
   for (uint32_t bt = 2; bt <= 5; ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
+    pipe_["gemv_i8_b" + std::to_string(bt) + "_s4"] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt, 4u});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
     if (hasCoop) {
@@ -1162,7 +1163,9 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
     gpu_.dispatch(pipe_["gemv_i8"], g, (diRows + 3u) / 4u, T);
   } else {
     GemvI8BPush g{addr(wd.core), recs, addr(wd.outputScale), di, HCD, diRows, Rec8k, diRows};
-    gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T)), g, (diRows + 3u) / 4u);
+    // HC down (K = 8192, ~260 rows): one row per workgroup, K split over its 4 subgroups
+    if (std::getenv("ENGINE_NO_HC_SPLIT")) gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T)), g, (diRows + 3u) / 4u);
+    else gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T) + "_s4"), g, diRows);
   }
   gpu_.barrier();
 
