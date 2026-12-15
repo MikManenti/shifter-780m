@@ -2516,8 +2516,16 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   stamp("mtp.head");
   gpu_.host_barrier();
   gpu_.submit();
-  if (pleTable_) pleTable_->prefetch(token, prefPrev);
-  gpu_.wait();
+  {
+    auto t0 = std::chrono::steady_clock::now();
+    if (pleTable_) pleTable_->prefetch(token, prefPrev);
+    auto t1 = std::chrono::steady_clock::now();
+    gpu_.wait();
+    auto t2 = std::chrono::steady_clock::now();
+    if (std::getenv("ENGINE_PLE_TRACE"))
+      std::fprintf(stderr, "PLETR prefetch %.3f gpuwait %.3f\n", std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                   std::chrono::duration<double, std::milli>(t2 - t1).count());
+  }
   collect_timing();
 }
 
@@ -2935,7 +2943,9 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
       pleTable_ && c.layers >= 2 &&
       std::find(c.pleLayers.begin(), c.pleLayers.end(), 0u) == c.pleLayers.end();
   if (pleTable_ && !overlapPle) {
+    { auto g0 = std::chrono::steady_clock::now();
     pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);
+    if (std::getenv("ENGINE_PLE_TRACE")) std::fprintf(stderr, "PLETR gather %.3f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count()); }
   }
 
   stamps_.clear();
@@ -2964,7 +2974,9 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     else ++gdnIdx;
     if (overlapPle && i == 0) {
       gpu_.submit_aux();
+      { auto g0 = std::chrono::steady_clock::now();
       pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);
+      if (std::getenv("ENGINE_PLE_TRACE")) std::fprintf(stderr, "PLETR gather %.3f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count()); }
       gpu_.begin_cont();
       gpu_.copy(io_, pleIoOff, batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
       gpu_.barrier();
@@ -2986,6 +2998,17 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     outLogits[t].resize(c.vocab);
     std::memcpy(outLogits[t].data(), src + uint64_t(t) * c.vocab, uint64_t(c.vocab) * 4);
   }
+}
+
+void Model::ple_prefetch_after_commit(const std::vector<uint32_t> &batch, uint32_t keep, uint32_t nextTok) {
+  if (!pleTable_ || keep == 0 || keep > batch.size() || std::getenv("ENGINE_NO_PLE_EARLY")) return;
+  int32_t r0 = pleTokenRing_[0], r1 = pleTokenRing_[1];
+  for (uint32_t k = 0; k < keep; ++k) { r0 = r1; r1 = int32_t(batch[k]); } // ring after the commit
+  if (pleFut_.valid()) pleFut_.wait();
+  pleFut_ = std::async(std::launch::async, [this, nextTok, r0, r1] {
+    const int32_t pv[2] = {r0, r1};
+    try { pleTable_->prefetch(nextTok, pv); } catch (...) {}
+  });
 }
 
 void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
