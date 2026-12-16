@@ -41,7 +41,7 @@ void hist_add(uint key, bool act, uint shift, uint lane) {
 }
 
 // Parallel descending 256-bin scan across threads 0..255 (8 waves of 32).
-void select_bucket(uint tid, uint sg, uint lane, uint pref, uint mask, uint shift) {
+void select_bucket(uint tid, uint sg, uint lane, uint pref, uint mask, uint rem, uint shift) {
   uint c = (tid < 256u) ? hist[255u - tid] : 0u;
   uint sgInc = subgroupInclusiveAdd(c);
   uint sgSum = subgroupBroadcast(sgInc, 31u);
@@ -54,7 +54,6 @@ void select_bucket(uint tid, uint sg, uint lane, uint pref, uint mask, uint shif
     }
     uint inc = wOff + sgInc;
     uint exc = inc - c;
-    uint rem = sRem;
     if (exc < rem && inc >= rem) {
       uint chosen = 255u - tid;
       sPrefix = pref | (chosen << shift);
@@ -139,6 +138,7 @@ void main() {
       uint shift = uint(24 - pass * 8);
       uint pref = sPrefix;
       uint mask = sMask;
+      uint rem = sRem;
       if (tid < 256u) hist[tid] = 0u;
       barrier();
 
@@ -150,7 +150,7 @@ void main() {
           hist_add(k3, v3 && ((k3 & mask) == pref), shift, lane);
       }
       barrier();
-      select_bucket(tid, sg, lane, pref, mask, shift);
+      select_bucket(tid, sg, lane, pref, mask, rem, shift);
     }
 
     uint thresh = sPrefix;
@@ -181,15 +181,17 @@ void main() {
     uint shift = uint(24 - pass * 8);
     uint pref = sPrefix;
     uint mask = sMask;
+    uint rem = sRem;
     if (tid < 256u) hist[tid] = 0u;
     barrier();
 
-    for (uint idx = tid; idx < realPools; idx += 512u) {
-      uint key = score_key(SC, idx);
-      hist_add(key, (key & mask) == pref, shift, lane);
+    for (uint base = 0u; base < realPools; base += 512u) {
+      uint idx = base + tid;
+      uint key = idx < realPools ? score_key(SC, idx) : 0u;
+      hist_add(key, idx < realPools && ((key & mask) == pref), shift, lane);
     }
     barrier();
-    select_bucket(tid, sg, lane, pref, mask, shift);
+    select_bucket(tid, sg, lane, pref, mask, rem, shift);
   }
 
   uint thresh = sPrefix;
