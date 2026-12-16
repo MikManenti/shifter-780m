@@ -42,15 +42,21 @@ int main(int argc, char **argv) {
     const uint32_t tm = std::getenv("TM") ? uint32_t(std::atoi(std::getenv("TM"))) : 64;
     const uint32_t sw = std::getenv("SW") ? uint32_t(std::atoi(std::getenv("SW"))) : 4;
     const uint32_t rps = std::getenv("RPS") ? uint32_t(std::atoi(std::getenv("RPS"))) : (s.N <= 4096 ? 16 : 32);
-    auto pipe = tm == 128 ? gpu.pipeline(spv, sizeof(GemmPush), {sw})
-                          : gpu.pipeline(spv, sizeof(GemmPush), {8u, rps});
-    const uint32_t tn = tm == 128 ? 128 : 4 * rps;
+    // gemm_i8 (TM=128) and gemm_i8_rdna2 (TM=64) share GemmPush and take
+    // {SW, OUT_FP16, A8_REC_STRIDE} with TN = 128.
+    const bool i8 = std::strstr(spv, "gemm_i8") != nullptr;
+    const bool i8Rdna2 = std::strstr(spv, "gemm_i8_rdna2") != nullptr;
+    auto pipe = i8 ? gpu.pipeline(spv, sizeof(GemmPush), {sw, 0u, 4608u})
+                   : (tm == 128 ? gpu.pipeline(spv, sizeof(GemmPush), {sw})
+                                : gpu.pipeline(spv, sizeof(GemmPush), {8u, rps}));
+    const uint32_t tn = i8 ? 128u : (tm == 128 ? 128u : 4 * rps);
+    const uint32_t gtm = i8Rdna2 ? 64u : (i8 ? 128u : tm);
     GemmPush g{wb.address, a8.address, sb.address, yb.address, 0, 0, 0, 0, s.K, s.N, 0, 0, T, s.N, 0};
     const int reps = 10;
     gpu.begin();
-    for (int r = 0; r < 3; ++r) { gpu.dispatch(pipe, g, s.N / tn, T / tm, 1); gpu.barrier(); }
+    for (int r = 0; r < 3; ++r) { gpu.dispatch(pipe, g, s.N / tn, T / gtm, 1); gpu.barrier(); }
     gpu.write_ts(0);
-    for (int r = 0; r < reps; ++r) { gpu.dispatch(pipe, g, s.N / tn, T / tm, 1); gpu.barrier(); }
+    for (int r = 0; r < reps; ++r) { gpu.dispatch(pipe, g, s.N / tn, T / gtm, 1); gpu.barrier(); }
     gpu.write_ts(1);
     gpu.submit_wait();
     double ms = gpu.read_ts(2)[1] / 1e6 / reps;

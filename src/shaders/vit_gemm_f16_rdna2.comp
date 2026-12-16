@@ -1,0 +1,155 @@
+#version 460
+// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA ViT GEMM.
+//   Y[t, r] = sum_k W[r, k] * X[t, k] + (bias ? bias[r] : 0)
+//             + (residual ? residual[t, r] : 0)
+// Same 56-byte VitGemmPush interface as vit_gemm_f16.comp. The RDNA2 grid is
+// ((rows + 127) / 128, (T + 63) / 64): 128 columns x 64 tokens, 256 threads.
+// Eight waves own 32 columns x 32 tokens each (32 FP32 accumulators/lane).
+// FP16 weights and FP16-rounded activations use 72-byte padded LDS rows.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, x, y, bias, residual;
+  uint K, rows, T;
+} p;
+
+const uint TN = 128, TM = 64, KS = 32, KP2 = 9;
+shared uvec2 Wp[TN * KP2]; // 9,216 B: 32 halfs + 4-half pad per row
+shared uvec2 Ap[TM * KP2]; // 4,608 B -> 13,824 B total
+
+float dot2(vec2 a, vec2 b, float acc) {
+  return fma(a.x, b.x, fma(a.y, b.y, acc));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint gx = gl_WorkGroupID.x, gy = gl_WorkGroupID.y;
+  {
+    const uint SW = 4u;
+    uint nx = gl_NumWorkGroups.x, ny = gl_NumWorkGroups.y;
+    uint lin = gy * nx + gx;
+    uint gsz = SW * ny;
+    uint gid = lin / gsz;
+    uint x0 = gid * SW;
+    uint w = min(SW, nx - x0);
+    uint rem = lin - gid * gsz;
+    gx = x0 + (rem % w);
+    gy = rem / w;
+  }
+  uint n0 = gx * TN, t0 = gy * TM;
+  if (n0 >= p.rows || t0 >= p.T) return;
+  uint nt = min(TM, p.T - t0);
+
+  // Two threads stage 32 FP16 weights per row; four stage 32 FP32 activations,
+  // rounded to FP16 exactly as in the cooperative-matrix kernel.
+  uint wr = tid >> 1, wh = tid & 1u;
+  uint wRow = min(n0 + wr, p.rows - 1u);
+  bool wOk = (n0 + wr) < p.rows;
+  uint ar = tid >> 2, ah = tid & 3u;
+  uint aTok = t0 + min(ar, nt - 1u);
+  bool aOk = ar < nt;
+
+  V4 W4 = V4(p.w + uint64_t(wRow) * p.K * 2u);
+  F4 X4 = F4(p.x + uint64_t(aTok) * p.K * 4u);
+  uvec4 nw0 = W4.v[wh * 2u + 0u], nw1 = W4.v[wh * 2u + 1u];
+  vec4 na0 = X4.v[ah * 2u + 0u], na1 = X4.v[ah * 2u + 1u];
+
+  uint sgN = sg & 3u, sgM = sg >> 2;
+  uint cLoc = (lane & 7u) * 2u;
+  uint tLoc = (lane >> 3) * 4u;
+  uint cBase = sgN * 32u + cLoc;
+  uint tBase = sgM * 32u + tLoc;
+  float acc[2][2][8];
+  [[unroll]] for (uint j = 0u; j < 2u; ++j)
+    [[unroll]] for (uint i = 0u; i < 2u; ++i)
+      [[unroll]] for (uint e = 0u; e < 8u; ++e) acc[j][i][e] = 0.0;
+
+  for (uint k0 = 0u; k0 < p.K; k0 += KS) {
+    if (k0 > 0u) barrier();
+    Wp[wr * KP2 + wh * 4u + 0u] = wOk ? nw0.xy : uvec2(0u);
+    Wp[wr * KP2 + wh * 4u + 1u] = wOk ? nw0.zw : uvec2(0u);
+    Wp[wr * KP2 + wh * 4u + 2u] = wOk ? nw1.xy : uvec2(0u);
+    Wp[wr * KP2 + wh * 4u + 3u] = wOk ? nw1.zw : uvec2(0u);
+    Ap[ar * KP2 + ah * 2u + 0u] = aOk
+        ? uvec2(packHalf2x16(na0.xy), packHalf2x16(na0.zw)) : uvec2(0u);
+    Ap[ar * KP2 + ah * 2u + 1u] = aOk
+        ? uvec2(packHalf2x16(na1.xy), packHalf2x16(na1.zw)) : uvec2(0u);
+    barrier();
+
+    // Branchless next-tile prefetch; the final iteration repeats the last tile.
+    uint kn = min(k0 + KS, p.K - KS);
+    uint kw = (kn >> 3) + wh * 2u;
+    uint kx = (kn >> 2) + ah * 2u;
+    nw0 = W4.v[kw + 0u]; nw1 = W4.v[kw + 1u];
+    na0 = X4.v[kx + 0u]; na1 = X4.v[kx + 1u];
+
+    // Eight uvec2 entries hold 32 halfs. Each uint supplies one FP16 pair.
+    [[unroll]] for (uint kk = 0u; kk < 8u; ++kk)
+      [[unroll]] for (uint h2 = 0u; h2 < 2u; ++h2) {
+        vec2 w00 = unpackHalf2x16(Wp[(cBase +  0u) * KP2 + kk][h2]);
+        vec2 w01 = unpackHalf2x16(Wp[(cBase +  1u) * KP2 + kk][h2]);
+        vec2 w10 = unpackHalf2x16(Wp[(cBase + 16u) * KP2 + kk][h2]);
+        vec2 w11 = unpackHalf2x16(Wp[(cBase + 17u) * KP2 + kk][h2]);
+        vec2 a00 = unpackHalf2x16(Ap[(tBase +  0u) * KP2 + kk][h2]);
+        vec2 a01 = unpackHalf2x16(Ap[(tBase +  1u) * KP2 + kk][h2]);
+        vec2 a02 = unpackHalf2x16(Ap[(tBase +  2u) * KP2 + kk][h2]);
+        vec2 a03 = unpackHalf2x16(Ap[(tBase +  3u) * KP2 + kk][h2]);
+        vec2 a10 = unpackHalf2x16(Ap[(tBase + 16u) * KP2 + kk][h2]);
+        vec2 a11 = unpackHalf2x16(Ap[(tBase + 17u) * KP2 + kk][h2]);
+        vec2 a12 = unpackHalf2x16(Ap[(tBase + 18u) * KP2 + kk][h2]);
+        vec2 a13 = unpackHalf2x16(Ap[(tBase + 19u) * KP2 + kk][h2]);
+
+        acc[0][0][0] = dot2(a00, w00, acc[0][0][0]);
+        acc[0][0][1] = dot2(a00, w01, acc[0][0][1]);
+        acc[0][0][2] = dot2(a01, w00, acc[0][0][2]);
+        acc[0][0][3] = dot2(a01, w01, acc[0][0][3]);
+        acc[0][0][4] = dot2(a02, w00, acc[0][0][4]);
+        acc[0][0][5] = dot2(a02, w01, acc[0][0][5]);
+        acc[0][0][6] = dot2(a03, w00, acc[0][0][6]);
+        acc[0][0][7] = dot2(a03, w01, acc[0][0][7]);
+        acc[1][0][0] = dot2(a00, w10, acc[1][0][0]);
+        acc[1][0][1] = dot2(a00, w11, acc[1][0][1]);
+        acc[1][0][2] = dot2(a01, w10, acc[1][0][2]);
+        acc[1][0][3] = dot2(a01, w11, acc[1][0][3]);
+        acc[1][0][4] = dot2(a02, w10, acc[1][0][4]);
+        acc[1][0][5] = dot2(a02, w11, acc[1][0][5]);
+        acc[1][0][6] = dot2(a03, w10, acc[1][0][6]);
+        acc[1][0][7] = dot2(a03, w11, acc[1][0][7]);
+        acc[0][1][0] = dot2(a10, w00, acc[0][1][0]);
+        acc[0][1][1] = dot2(a10, w01, acc[0][1][1]);
+        acc[0][1][2] = dot2(a11, w00, acc[0][1][2]);
+        acc[0][1][3] = dot2(a11, w01, acc[0][1][3]);
+        acc[0][1][4] = dot2(a12, w00, acc[0][1][4]);
+        acc[0][1][5] = dot2(a12, w01, acc[0][1][5]);
+        acc[0][1][6] = dot2(a13, w00, acc[0][1][6]);
+        acc[0][1][7] = dot2(a13, w01, acc[0][1][7]);
+        acc[1][1][0] = dot2(a10, w10, acc[1][1][0]);
+        acc[1][1][1] = dot2(a10, w11, acc[1][1][1]);
+        acc[1][1][2] = dot2(a11, w10, acc[1][1][2]);
+        acc[1][1][3] = dot2(a11, w11, acc[1][1][3]);
+        acc[1][1][4] = dot2(a12, w10, acc[1][1][4]);
+        acc[1][1][5] = dot2(a12, w11, acc[1][1][5]);
+        acc[1][1][6] = dot2(a13, w10, acc[1][1][6]);
+        acc[1][1][7] = dot2(a13, w11, acc[1][1][7]);
+      }
+  }
+
+  // Direct FP32 epilogue: no accumulator staging or extra workgroup barrier.
+  bool hasBias = p.bias != uint64_t(0), hasRes = p.residual != uint64_t(0);
+  [[unroll]] for (uint j = 0u; j < 2u; ++j)
+    [[unroll]] for (uint i = 0u; i < 2u; ++i)
+      [[unroll]] for (uint q = 0u; q < 4u; ++q)
+        [[unroll]] for (uint pp = 0u; pp < 2u; ++pp) {
+          uint n = n0 + sgN * 32u + j * 16u + cLoc + pp;
+          uint t = t0 + sgM * 32u + i * 16u + tLoc + q;
+          if (n < p.rows && t < p.T) {
+            uint64_t off = (uint64_t(t) * p.rows + n) * 4ul;
+            float v = acc[j][i][q * 2u + pp];
+            if (hasBias) v += F32(p.bias).v[n];
+            if (hasRes) v += F32(p.residual + off).v[0];
+            F32(p.y + off).v[0] = v;
+          }
+        }
+}

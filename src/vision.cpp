@@ -147,10 +147,11 @@ VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
   auto mk = [&](const char *name, uint32_t pushBytes) {
     return gpu_.pipeline(spvDir / (std::string(name) + ".spv"), pushBytes);
   };
-  pipe_["gemm"] = mk("vit_gemm_f16", sizeof(VitGemmPush));
+  const bool hasCoop = gpu_.info().cooperativeMatrix;
+  pipe_["gemm"] = mk(hasCoop ? "vit_gemm_f16" : "vit_gemm_f16_rdna2", sizeof(VitGemmPush));
   pipe_["ln"] = mk("vit_layernorm", sizeof(VitLnPush));
   pipe_["qkv_rope"] = mk("vit_qkv_rope", sizeof(VitQkvRopePush));
-  pipe_["attn"] = mk("vit_attn", sizeof(VitAttnPush));
+  pipe_["attn"] = mk(hasCoop ? "vit_attn" : "vit_attn_rdna2", sizeof(VitAttnPush));
   pipe_["gelu"] = mk("vit_gelu_tanh", sizeof(VitGeluPush));
 
   load_mmproj(mmprojPath);
@@ -545,12 +546,14 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
 
   const uint64_t SA = scratch_.address;
   auto R = [&](const char *name) { return SA + soff_[name]; };
+  const bool hasCoop = gpu_.info().cooperativeMatrix;
+  const uint32_t gemmTm = hasCoop ? 128u : 64u;
   auto gemm = [&](const std::string &wname, uint64_t x, uint64_t y, uint32_t T,
                   const std::string &bname, uint64_t residual) {
     const Weight &wt = w_.at(wname);
     uint64_t bAddr = bname.empty() ? 0ull : w_.at(bname).addr;
     VitGemmPush p{wt.addr, x, y, bAddr, residual, wt.cols, wt.rows, T};
-    gpu_.dispatch(pipe_["gemm"], p, (wt.rows + 127u) / 128u, (T + 127u) / 128u);
+    gpu_.dispatch(pipe_["gemm"], p, (wt.rows + 127u) / 128u, (T + gemmTm - 1u) / gemmTm);
   };
 
   gpu_.begin();
@@ -579,6 +582,12 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
     VitAttnPush at{R("q"), R("k"), R("v"), R("attn_o"), nPatches, heads_, headDim_, attnScale};
     gpu_.dispatch(pipe_["attn"], at, (nPatches + 63u) / 64u, heads_);
     gpu_.barrier();
+    if (!hasCoop && nPatches >= 8192u) {
+      // Keep large bidirectional attention in its own submission, below the
+      // amdgpu 2 s ring-timeout envelope on RDNA2.
+      gpu_.submit_wait();
+      gpu_.begin();
+    }
 
     gemm(pfx + "attn_out.weight", R("attn_o"), R("x"), nPatches, pfx + "attn_out.bias", R("x"));
     gpu_.barrier();
@@ -597,9 +606,9 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
 
     gemm(pfx + "ffn_down.weight", R("ffn"), R("x"), nPatches, pfx + "ffn_down.bias", R("x"));
     gpu_.barrier();
-
-    // Optional per-chunk submits keep one ViT job short enough for the amdgpu watchdog.
-    if (layersPerSubmit_ && (il + 1) % layersPerSubmit_ == 0 && il + 1 < layers_) {
+    // Optional per-chunk submits keep one ViT job short enough for the amdgpu watchdog
+    // (always bound RDNA2 to at most 1 layer per submission).
+    if ((!hasCoop || (layersPerSubmit_ && (il + 1) % layersPerSubmit_ == 0)) && il + 1 < layers_) {
       gpu_.submit_wait();
       gpu_.begin();
     }

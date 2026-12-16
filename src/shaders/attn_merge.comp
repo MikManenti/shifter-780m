@@ -3,6 +3,7 @@
 // the sigmoid output gate.
 #include "common.glsl"
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
 layout(push_constant, scalar) uniform P { uint64_t part, gate, out_; uint chunks, n0, gateStride, nh, chunkSize; } p;
 void main() {
   uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
@@ -16,6 +17,9 @@ void main() {
     l += part.v[c * 258 + 1] * f;
     o += part.v[c * 258 + 2 + d] * f;
   }
-  F32(p.out_ + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] =
-      o / l * sigmoid(F32(p.gate + uint64_t(t) * p.gateStride * 4).v[h * 256 + d]);
+  float r = o / l * sigmoid(F32(p.gate + uint64_t(t) * p.gateStride * 4).v[h * 256 + d]);
+  if (OUT_FP16 == 0u)
+    F32(p.out_ + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] = r;
+  else
+    F16(p.out_ + uint64_t(t) * p.nh * 256 * 2).v[h * 256 + d] = float16_t(r);
 }

@@ -1,0 +1,203 @@
+#version 460
+// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA ViT
+// bidirectional online-softmax FlashAttention (dHead <= 80).
+// Same 48-byte VitAttnPush interface and grid ((T + 63) / 64, nHeads) as
+// vit_attn.comp. Eight Wave32s each own eight query tokens and a 64-key block.
+// lane = (qg << 4) | sub: four queries x four keys for QK^T/softmax, then
+// four queries x (4 + 4) dimensions for PV. Softmax reductions stay within
+// each 16-lane half-wave. Q/K/V and probabilities are staged as FP16; scores,
+// m/l, and PV accumulators are FP32. LDS = 29,696 B.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t q, k, v, o;
+  uint T, nHeads, dHead;
+  float scale;
+} p;
+
+const uint QS2 = 21u; // 80 halfs + one uvec2 pad (42 dwords per row)
+shared uvec2 Qs[64u * QS2];          // 10,752 B, loaded once
+shared uvec2 KV[64u * QS2];          // 10,752 B, K then V
+shared f16vec4 Ps[8u][2u][64u];      //  8,192 B -> 29,696 B total
+
+uvec2 load_h4(uint64_t base, uint row, uint h, uint col2) {
+  uint d0 = col2 * 4u;
+  if (d0 >= p.dHead || row >= p.T) return uvec2(0u);
+  uint64_t rowOff = ((uint64_t(row) * p.nHeads + h) * p.dHead + d0) * 2ul;
+  if (d0 + 4u <= p.dHead) return V2U(base + rowOff).v[0];
+  F16 H = F16(base + rowOff);
+  float16_t x0 = H.v[0];
+  float16_t x1 = (d0 + 1u < p.dHead) ? H.v[1] : float16_t(0.0);
+  float16_t x2 = (d0 + 2u < p.dHead) ? H.v[2] : float16_t(0.0);
+  return uvec2(packHalf2x16(vec2(float(x0), float(x1))),
+               packHalf2x16(vec2(float(x2), 0.0)));
+}
+
+vec4 unpack_h4(uvec2 v) {
+  vec2 lo = unpackHalf2x16(v.x), hi = unpackHalf2x16(v.y);
+  return vec4(lo, hi);
+}
+
+float dot4(vec4 a, vec4 b, float acc) {
+  acc = fma(a.x, b.x, fma(a.y, b.y, acc));
+  return fma(a.z, b.z, fma(a.w, b.w, acc));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint wgTok0 = gl_WorkGroupID.x * 64u;
+  uint h = gl_WorkGroupID.y;
+  if (wgTok0 >= p.T) return;
+
+  // 256 threads stage 64 x 80 FP16 values: four threads per row, five H4s each.
+  uint lr = tid >> 2, lc = tid & 3u;
+  [[unroll]] for (uint u = 0u; u < 5u; ++u) {
+    uint col = u * 4u + lc;
+    Qs[lr * QS2 + col] = load_h4(p.q, wgTok0 + lr, h, col);
+  }
+  barrier();
+
+  uint qg = lane >> 4, sub = lane & 15u;
+  uint qLocal0 = sg * 8u + qg * 4u;
+  const float scale2 = p.scale * 1.4426950408889634;
+  float o0[4][4], o1[4][4];
+  float m[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+  float l[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  [[unroll]] for (uint qi = 0u; qi < 4u; ++qi)
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+      o0[qi][d] = 0.0;
+      o1[qi][d] = 0.0;
+    }
+
+  uint nkb = (p.T + 63u) >> 6;
+  for (uint kb = 0u; kb < nkb; ++kb) {
+    uint kbBase = kb * 64u;
+    [[unroll]] for (uint u = 0u; u < 5u; ++u) {
+      uint col = u * 4u + lc;
+      KV[lr * QS2 + col] = load_h4(p.k, kbBase + lr, h, col);
+    }
+    barrier();
+
+    // QK^T: each lane owns four queries and keys {sub,16+sub,32+sub,48+sub}.
+    float s[4][4];
+    [[unroll]] for (uint qi = 0u; qi < 4u; ++qi)
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) s[qi][j] = 0.0;
+    [[dont_unroll]] for (uint d = 0u; d < 20u; ++d) {
+      if (d * 4u >= p.dHead) break;
+      vec4 q0 = unpack_h4(Qs[(qLocal0 + 0u) * QS2 + d]);
+      vec4 q1 = unpack_h4(Qs[(qLocal0 + 1u) * QS2 + d]);
+      vec4 q2 = unpack_h4(Qs[(qLocal0 + 2u) * QS2 + d]);
+      vec4 q3 = unpack_h4(Qs[(qLocal0 + 3u) * QS2 + d]);
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        vec4 kv = unpack_h4(KV[(j * 16u + sub) * QS2 + d]);
+        s[0][j] = dot4(q0, kv, s[0][j]);
+        s[1][j] = dot4(q1, kv, s[1][j]);
+        s[2][j] = dot4(q2, kv, s[2][j]);
+        s[3][j] = dot4(q3, kv, s[3][j]);
+      }
+    }
+
+    // Log2-domain online softmax. Invalid queries and tail keys contribute
+    // exactly zero; every subgroup operation is uniform in its 16-lane half.
+#define SOFTMAX(QI, PH) { \
+      bool qok = wgTok0 + qLocal0 + uint(QI) < p.T; \
+      float v0 = (qok && kbBase + sub       < p.T) ? s[QI][0] * scale2 : -1e30; \
+      float v1 = (qok && kbBase + sub + 16u < p.T) ? s[QI][1] * scale2 : -1e30; \
+      float v2 = (qok && kbBase + sub + 32u < p.T) ? s[QI][2] * scale2 : -1e30; \
+      float v3 = (qok && kbBase + sub + 48u < p.T) ? s[QI][3] * scale2 : -1e30; \
+      float mx = max(max(v0, v1), max(v2, v3)); \
+      mx = max(mx, subgroupShuffleXor(mx, 8)); \
+      mx = max(mx, subgroupShuffleXor(mx, 4)); \
+      mx = max(mx, subgroupShuffleXor(mx, 2)); \
+      mx = max(mx, subgroupShuffleXor(mx, 1)); \
+      float mn = max(m[QI], mx); \
+      float a = (m[QI] <= -1e29 || mn <= -1e29) ? 0.0 : exp2(m[QI] - mn); \
+      v0 = (v0 <= -1e29) ? 0.0 : exp2(v0 - mn); \
+      v1 = (v1 <= -1e29) ? 0.0 : exp2(v1 - mn); \
+      v2 = (v2 <= -1e29) ? 0.0 : exp2(v2 - mn); \
+      v3 = (v3 <= -1e29) ? 0.0 : exp2(v3 - mn); \
+      PH = f16vec4(float16_t(v0), float16_t(v1), float16_t(v2), float16_t(v3)); \
+      float rs = (v0 + v1) + (v2 + v3); \
+      rs += subgroupShuffleXor(rs, 8); \
+      rs += subgroupShuffleXor(rs, 4); \
+      rs += subgroupShuffleXor(rs, 2); \
+      rs += subgroupShuffleXor(rs, 1); \
+      l[QI] = l[QI] * a + rs; \
+      m[QI] = mn; \
+      if (kb > 0u) { \
+        [[unroll]] for (uint d = 0u; d < 4u; ++d) { \
+          o0[QI][d] *= a; \
+          o1[QI][d] *= a; \
+        } \
+      } \
+    }
+    f16vec4 ph0, ph1, ph2, ph3;
+    SOFTMAX(0, ph0)
+    SOFTMAX(1, ph1)
+    SOFTMAX(2, ph2)
+    SOFTMAX(3, ph3)
+#undef SOFTMAX
+
+    // Pack four query probabilities per key for the register-resident PV pass.
+    Ps[sg][qg][ 0u + sub] = f16vec4(ph0.x, ph1.x, ph2.x, ph3.x);
+    Ps[sg][qg][16u + sub] = f16vec4(ph0.y, ph1.y, ph2.y, ph3.y);
+    Ps[sg][qg][32u + sub] = f16vec4(ph0.z, ph1.z, ph2.z, ph3.z);
+    Ps[sg][qg][48u + sub] = f16vec4(ph0.w, ph1.w, ph2.w, ph3.w);
+
+    // All waves must finish reading K before KV is reused for V.
+    barrier();
+    [[unroll]] for (uint u = 0u; u < 5u; ++u) {
+      uint col = u * 4u + lc;
+      KV[lr * QS2 + col] = load_h4(p.v, kbBase + lr, h, col);
+    }
+    barrier();
+
+    // PV: lanes cover dims 0..63; lanes 0..3 also cover dims 64..79.
+    [[dont_unroll]] for (uint k = 0u; k < 64u; ++k) {
+      f16vec4 pw = Ps[sg][qg][k];
+      vec4 v0 = unpack_h4(KV[k * QS2 + sub]);
+      vec4 v1 = (sub < 4u) ? unpack_h4(KV[k * QS2 + 16u + sub]) : vec4(0.0);
+      float p0 = float(pw.x), p1 = float(pw.y);
+      float p2 = float(pw.z), p3 = float(pw.w);
+#define PV4(PW, O, VV) \
+      O[PW][0] = fma(p##PW, VV.x, O[PW][0]); \
+      O[PW][1] = fma(p##PW, VV.y, O[PW][1]); \
+      O[PW][2] = fma(p##PW, VV.z, O[PW][2]); \
+      O[PW][3] = fma(p##PW, VV.w, O[PW][3])
+      PV4(0, o0, v0); PV4(1, o0, v0); PV4(2, o0, v0); PV4(3, o0, v0);
+      PV4(0, o1, v1); PV4(1, o1, v1); PV4(2, o1, v1); PV4(3, o1, v1);
+#undef PV4
+    }
+    barrier();
+  }
+
+  // Coalesced FP32 epilogue with tails for any dHead <= 80.
+  [[unroll]] for (uint qi = 0u; qi < 4u; ++qi) {
+    uint t = wgTok0 + qLocal0 + qi;
+    if (t < p.T) {
+      float inv = (l[qi] > 0.0) ? 1.0 / l[qi] : 0.0;
+      [[unroll]] for (uint part = 0u; part < 2u; ++part) {
+        uint dim0 = part * 64u + sub * 4u;
+        if (dim0 < p.dHead) {
+          uint64_t oBase = p.o + ((uint64_t(t) * p.nHeads + h) * p.dHead + dim0) * 4ul;
+          vec4 v = (part == 0u)
+              ? vec4(o0[qi][0], o0[qi][1], o0[qi][2], o0[qi][3])
+              : vec4(o1[qi][0], o1[qi][1], o1[qi][2], o1[qi][3]);
+          v *= inv;
+          if (dim0 + 4u <= p.dHead) {
+            F4(oBase).v[0] = v;
+          } else {
+            F32 O = F32(oBase);
+            uint rem = p.dHead - dim0;
+            if (rem > 0u) O.v[0] = v.x;
+            if (rem > 1u) O.v[1] = v.y;
+            if (rem > 2u) O.v[2] = v.z;
+          }
+        }
+      }
+    }
+  }
+}

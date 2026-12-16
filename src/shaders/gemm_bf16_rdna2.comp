@@ -1,0 +1,150 @@
+#version 460
+// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) token-batched BF16/FP16
+// projection (router, GDN a/b): y[t][r] = sum_k W[r,k] x[t][k].
+//
+// Same 64-row x 64-token tile, 72-byte conflict-free FP16 LDS staging and FP32
+// output as gemm_bf16.comp; the cooperative-matrix FP16 multiply is replaced by
+// a Wave32 FP32-FMA micro-kernel. 128 threads = 4 waves: each wave owns 16 rows,
+// every lane 4 rows x 8 tokens (32 accumulators). FP16 operands are widened to
+// FP32 exactly (11-bit mantissas are lossless in FP32), so only the summation
+// order differs from the cooperative-matrix path.
+#include "common.glsl"
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint F32_W = 0;
+layout(constant_id = 1) const uint IN_FP16 = 0;
+
+layout(push_constant, scalar) uniform P { uint64_t w, x, y; uint K, rows, T; } p;
+
+const uint TN = 64, TM = 64, KS = 32, KP2 = 9; // 9 uvec2 = 36 halfs = 72 bytes (conflict-free ds_load_b64)
+shared uvec2 Wp[TN * KP2];
+shared uvec2 Ap[TM * KP2];
+shared float Cst[4][256];
+
+uvec2 bf16_to_f16_pair(uvec2 bw) {
+  vec2 a = vec2(uintBitsToFloat(bw.x << 16), uintBitsToFloat(bw.x & 0xFFFF0000u));
+  vec2 b = vec2(uintBitsToFloat(bw.y << 16), uintBitsToFloat(bw.y & 0xFFFF0000u));
+  return uvec2(packHalf2x16(a), packHalf2x16(b));
+}
+
+vec4 unpair(uvec2 s) { return vec4(unpackHalf2x16(s.x), unpackHalf2x16(s.y)); }
+
+void main() {
+  uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint n0 = gl_WorkGroupID.x * TN;
+  uint t0 = gl_WorkGroupID.y * TM;
+  if (n0 >= p.rows || t0 >= p.T) return;
+  uint nt = min(TM, p.T - t0);
+
+  uint r = tid >> 1, h = tid & 1u; // row 0..63, half 0..1 (16 cols)
+  uint wRow = min(n0 + r, p.rows - 1);
+  bool wOk = n0 + r < p.rows;
+  uint aTok = t0 + min(r, nt - 1);
+  bool aOk = r < nt;
+
+  V4 W4 = V4(p.w + uint64_t(wRow) * p.K * 2);
+  F4 WF4 = F4(p.w + uint64_t(wRow) * p.K * 4);
+  F4 X4 = F4(p.x + uint64_t(aTok) * p.K * 4);
+  V4 XH4 = V4(p.x + uint64_t(aTok) * p.K * 2);
+
+  // Lane micro-tile: 4 rows x 8 tokens, all inside one 16-token slice.
+  uint nGrp = lane & 3u;   // 0..3 -> 4 rows each
+  uint tGrp = lane >> 2u;  // 0..7 -> 8 tokens each
+  uint nBase = sg * 16u + nGrp * 4u;
+  uint tSlice = tGrp >> 1u;                // token slice (16 tokens)
+  uint tBase = tSlice * 16u + (tGrp & 1u) * 8u;
+
+  float acc[4][8];
+  [[unroll]] for (uint i = 0; i < 4; ++i)
+    [[unroll]] for (uint j = 0; j < 8; ++j) acc[i][j] = 0.0;
+
+  // Prefetch k0 = 0 (16 weights, 16 activations).
+  uvec4 nw0 = uvec4(0), nw1 = uvec4(0);
+  vec4 fw0 = vec4(0), fw1 = vec4(0), fw2 = vec4(0), fw3 = vec4(0);
+  if (F32_W != 0u) {
+    fw0 = WF4.v[h * 4 + 0]; fw1 = WF4.v[h * 4 + 1]; fw2 = WF4.v[h * 4 + 2]; fw3 = WF4.v[h * 4 + 3];
+  } else {
+    nw0 = W4.v[h * 2 + 0]; nw1 = W4.v[h * 2 + 1];
+  }
+  vec4 nx0 = vec4(0), nx1 = vec4(0), nx2 = vec4(0), nx3 = vec4(0);
+  uvec4 nh0 = uvec4(0), nh1 = uvec4(0);
+  if (IN_FP16 != 0u) {
+    nh0 = XH4.v[h * 2 + 0]; nh1 = XH4.v[h * 2 + 1];
+  } else {
+    nx0 = X4.v[h * 4 + 0]; nx1 = X4.v[h * 4 + 1]; nx2 = X4.v[h * 4 + 2]; nx3 = X4.v[h * 4 + 3];
+  }
+
+  for (uint k0 = 0; k0 < p.K; k0 += KS) {
+    if (k0 > 0u) barrier();
+    if (F32_W != 0u) {
+      Wp[r * KP2 + h * 4 + 0] = wOk ? uvec2(packHalf2x16(fw0.xy), packHalf2x16(fw0.zw)) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 1] = wOk ? uvec2(packHalf2x16(fw1.xy), packHalf2x16(fw1.zw)) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 2] = wOk ? uvec2(packHalf2x16(fw2.xy), packHalf2x16(fw2.zw)) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 3] = wOk ? uvec2(packHalf2x16(fw3.xy), packHalf2x16(fw3.zw)) : uvec2(0);
+    } else {
+      Wp[r * KP2 + h * 4 + 0] = wOk ? bf16_to_f16_pair(nw0.xy) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 1] = wOk ? bf16_to_f16_pair(nw0.zw) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 2] = wOk ? bf16_to_f16_pair(nw1.xy) : uvec2(0);
+      Wp[r * KP2 + h * 4 + 3] = wOk ? bf16_to_f16_pair(nw1.zw) : uvec2(0);
+    }
+    if (IN_FP16 != 0u) {
+      Ap[r * KP2 + h * 4 + 0] = aOk ? nh0.xy : uvec2(0);
+      Ap[r * KP2 + h * 4 + 1] = aOk ? nh0.zw : uvec2(0);
+      Ap[r * KP2 + h * 4 + 2] = aOk ? nh1.xy : uvec2(0);
+      Ap[r * KP2 + h * 4 + 3] = aOk ? nh1.zw : uvec2(0);
+    } else {
+      Ap[r * KP2 + h * 4 + 0] = aOk ? uvec2(packHalf2x16(nx0.xy), packHalf2x16(nx0.zw)) : uvec2(0);
+      Ap[r * KP2 + h * 4 + 1] = aOk ? uvec2(packHalf2x16(nx1.xy), packHalf2x16(nx1.zw)) : uvec2(0);
+      Ap[r * KP2 + h * 4 + 2] = aOk ? uvec2(packHalf2x16(nx2.xy), packHalf2x16(nx2.zw)) : uvec2(0);
+      Ap[r * KP2 + h * 4 + 3] = aOk ? uvec2(packHalf2x16(nx3.xy), packHalf2x16(nx3.zw)) : uvec2(0);
+    }
+    barrier();
+
+    uint kn = min(k0 + KS, p.K - KS);
+    uint kw = kn / 8 + h * 2;  // uvec4 index (8 BF16/FP16s per uvec4)
+    uint kx = kn / 4 + h * 4;  // vec4 index (4 FP32s per vec4)
+    if (F32_W != 0u) {
+      fw0 = WF4.v[kx + 0]; fw1 = WF4.v[kx + 1]; fw2 = WF4.v[kx + 2]; fw3 = WF4.v[kx + 3];
+    } else {
+      nw0 = W4.v[kw + 0]; nw1 = W4.v[kw + 1];
+    }
+    if (IN_FP16 != 0u) {
+      nh0 = XH4.v[kw + 0]; nh1 = XH4.v[kw + 1];
+    } else {
+      nx0 = X4.v[kx + 0]; nx1 = X4.v[kx + 1]; nx2 = X4.v[kx + 2]; nx3 = X4.v[kx + 3];
+    }
+
+    [[unroll]] for (uint kq = 0; kq < 8; ++kq) {
+      vec4 w0 = unpair(Wp[(nBase + 0u) * KP2 + kq]);
+      vec4 w1 = unpair(Wp[(nBase + 1u) * KP2 + kq]);
+      vec4 w2 = unpair(Wp[(nBase + 2u) * KP2 + kq]);
+      vec4 w3 = unpair(Wp[(nBase + 3u) * KP2 + kq]);
+      [[unroll]] for (uint q = 0; q < 8; ++q) {
+        vec4 xq = unpair(Ap[(tBase + q) * KP2 + kq]);
+        acc[0][q] = fma(w0.x, xq.x, fma(w0.y, xq.y, fma(w0.z, xq.z, fma(w0.w, xq.w, acc[0][q]))));
+        acc[1][q] = fma(w1.x, xq.x, fma(w1.y, xq.y, fma(w1.z, xq.z, fma(w1.w, xq.w, acc[1][q]))));
+        acc[2][q] = fma(w2.x, xq.x, fma(w2.y, xq.y, fma(w2.z, xq.z, fma(w2.w, xq.w, acc[2][q]))));
+        acc[3][q] = fma(w3.x, xq.x, fma(w3.y, xq.y, fma(w3.z, xq.z, fma(w3.w, xq.w, acc[3][q]))));
+      }
+    }
+  }
+
+  // Epilogue: stage the 16x16 FP32 tiles, then write them out coalesced.
+  [[unroll]] for (uint i = 0; i < 4; ++i) {
+    if (i * 16 >= nt) break;
+    if (tSlice == i) {
+      [[unroll]] for (uint p = 0; p < 4; ++p)
+        [[unroll]] for (uint q = 0; q < 8; ++q)
+          Cst[sg][((tGrp & 1u) * 8u + q) * 16u + nGrp * 4u + p] = acc[p][q];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint e = lane; e < 256; e += 32) {
+      uint t = i * 16 + e / 16, n = sg * 16 + e % 16;
+      if (t < nt && n0 + n < p.rows)
+        F32(p.y + (uint64_t(t0 + t) * p.rows + n0 + n) * 4).v[0] = Cst[sg][e];
+    }
+    subgroupBarrier();
+  }
+}

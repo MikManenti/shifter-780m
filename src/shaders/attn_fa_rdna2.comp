@@ -1,0 +1,347 @@
+#version 460
+// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA Prefill
+// FlashAttention (BM = 16 queries x G = 8 GQA heads, BN = 64 keys, D = 256).
+//
+// Interface matches attn_fa.comp (80 B FaPush, OUT_FP16 & SPLIT spec constants,
+// grid = ((T + 15) / 16, nkv, splits), kbPer in 64-key blocks) so bench_fa and
+// attn_fa_merge.comp work unmodified.
+//
+// Workgroup layout: local_size_x = 512 (16 Wave32s = 2 waves per query head):
+// - wave sg owns head h = kvh * (nh/nkv) + (sg >> 1) and 8 queries (sg & 1 ? 8..15 : 0..7).
+// - lane = (qg << 4) | sub, with qg in 0..1 (4 queries/lane) and sub in 0..15:
+//   * QK^T & online softmax: 4 queries x 4 keys (k = j*16 + sub) -> 16 accumulators/lane,
+//     16-lane half-wave subgroupShuffleXor(8,4,2,1) reductions.
+//   * PV: same 4 queries x 16 dims (d = sub*8..+7 and 128+sub*8..+7) -> 64 O accumulators/lane,
+//     zero inter-lane O/alpha/m/l shuffling and direct coalesced register-to-global epilogue.
+// - Shared LDS: KV[64 * 33] H8 (33,792 B, 0-way conflict for 128-bit K/V loads & stores)
+//   + Ps[16][2][64] f16vec4 (16,384 B, 0-way conflict write / broadcast read) = 50,176 B (49.0 KiB).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
+// SPLIT != 0: split-K over 64-key blocks; writes unnormalized log2-domain
+// (m, l, O[256]) to part[((z * T + t) * nh + h) * 258] for attn_fa_merge.comp.
+layout(constant_id = 1) const uint SPLIT = 0;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qh, kcache, vcache, gate, out_;
+  uint nh, nkv, pos0, capacity, T, gateStride;
+  uint64_t part;
+  uint kbPer, pad_;
+} p;
+
+struct H8 { f16vec4 a, b; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 v[]; };
+
+// 32 H8 (256 halfs = 512 B) + 1 H8 pad = 528 B (132 dwords = 4 mod 32 banks):
+// 0-way bank conflicts for both 16-lane column-strided K reads and row-major V reads.
+const uint RS8 = 33u;
+shared H8 KV[64u * RS8];          // 33,792 B
+shared f16vec4 Ps[16u][2u][64u];  // 16,384 B -> 50,176 B total (49.0 KiB)
+
+float dot8(H8 q, H8 k, float acc) {
+  acc = fma(float(q.a.x), float(k.a.x), fma(float(q.a.y), float(k.a.y), acc));
+  acc = fma(float(q.a.z), float(k.a.z), fma(float(q.a.w), float(k.a.w), acc));
+  acc = fma(float(q.b.x), float(k.b.x), fma(float(q.b.y), float(k.b.y), acc));
+  acc = fma(float(q.b.z), float(k.b.z), fma(float(q.b.w), float(k.b.w), acc));
+  return acc;
+}
+
+void main() {
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  // FA4 LPT causal scheduling: longest causal query tiles launch first.
+  uint gx = gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x;
+  uint tok0 = gx * 16u;
+  if (tok0 >= p.T) return;
+
+  uint kvh = gl_WorkGroupID.y;
+  uint G = p.nh / p.nkv;
+  uint headLocal = sg >> 1;
+  uint waveQHalf = sg & 1u;
+  uint h = kvh * G + headLocal;
+  uint hSafe = min(h, p.nh - 1u);
+
+  uint rows = min(16u, p.T - tok0);
+  uint firstPos = p.pos0 + tok0;
+  uint lastPos = firstPos + rows - 1u;
+  uint maxRow = min(lastPos, p.capacity - 1u);
+  uint nkb = (lastPos >> 6) + 1u;
+  uint nFull = (firstPos + 1u) >> 6;
+  uint kbStart = 0u;
+  if (SPLIT != 0u) {
+    kbStart = gl_WorkGroupID.z * p.kbPer;
+    nkb = min(nkb, kbStart + p.kbPer);
+  }
+
+  uint qg = lane >> 4;
+  uint sub = lane & 15u;
+
+  uint qStride8 = p.nh * 32u;
+  F16V8 Q8 = F16V8(p.qh + (uint64_t(tok0) * p.nh + hSafe) * 512u);
+  F16V8 K8 = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512u);
+  F16V8 V8 = F16V8(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+
+  uint qOff0 = min(waveQHalf * 8u + qg * 4u + 0u, rows - 1u) * qStride8;
+  uint qOff1 = min(waveQHalf * 8u + qg * 4u + 1u, rows - 1u) * qStride8;
+  uint qOff2 = min(waveQHalf * 8u + qg * 4u + 2u, rows - 1u) * qStride8;
+  uint qOff3 = min(waveQHalf * 8u + qg * 4u + 3u, rows - 1u) * qStride8;
+
+  const float scale = (1.0 / 16.0) * 1.4426950408889634;
+
+  float o[4][16];
+  [[unroll]] for (uint qi = 0u; qi < 4u; ++qi)
+    [[unroll]] for (uint d = 0u; d < 16u; ++d) o[qi][d] = 0.0;
+  float m[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+  float l[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+  // Software-prefetched first K block (4 coalesced 512 B rows per wave).
+  H8 nk0, nk1, nk2, nk3;
+  if (kbStart < nkb) {
+    uint kBase0 = kbStart * 64u;
+    nk0 = K8.v[min(kBase0 +  0u + sg, maxRow) * 32u + lane];
+    nk1 = K8.v[min(kBase0 + 16u + sg, maxRow) * 32u + lane];
+    nk2 = K8.v[min(kBase0 + 32u + sg, maxRow) * 32u + lane];
+    nk3 = K8.v[min(kBase0 + 48u + sg, maxRow) * 32u + lane];
+  }
+
+  for (uint kb = kbStart; kb < nkb; ++kb) {
+    uint kbBase = kb * 64u;
+    // Stage prefetched K block (64 x 256 FP16) into KV LDS.
+    KV[( 0u + sg) * RS8 + lane] = nk0;
+    KV[(16u + sg) * RS8 + lane] = nk1;
+    KV[(32u + sg) * RS8 + lane] = nk2;
+    KV[(48u + sg) * RS8 + lane] = nk3;
+    barrier();
+
+    // 1. QK^T: 4 queries x 4 keys per lane over D = 256 (32 steps of 8 halfs).
+    float s[4][4];
+    [[unroll]] for (uint qi = 0u; qi < 4u; ++qi)
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) s[qi][j] = 0.0;
+
+    [[dont_unroll]] for (uint d = 0u; d < 32u; ++d) {
+      H8 rq0 = Q8.v[qOff0 + d];
+      H8 rq1 = Q8.v[qOff1 + d];
+      H8 rq2 = Q8.v[qOff2 + d];
+      H8 rq3 = Q8.v[qOff3 + d];
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        H8 rk = KV[(j * 16u + sub) * RS8 + d];
+        s[0][j] = dot8(rq0, rk, s[0][j]);
+        s[1][j] = dot8(rq1, rk, s[1][j]);
+        s[2][j] = dot8(rq2, rk, s[2][j]);
+        s[3][j] = dot8(rq3, rk, s[3][j]);
+      }
+    }
+
+    // Prefetch V block into registers while softmax runs (q/rk registers now dead).
+    H8 vr0 = V8.v[min(kbBase +  0u + sg, maxRow) * 32u + lane];
+    H8 vr1 = V8.v[min(kbBase + 16u + sg, maxRow) * 32u + lane];
+    H8 vr2 = V8.v[min(kbBase + 32u + sg, maxRow) * 32u + lane];
+    H8 vr3 = V8.v[min(kbBase + 48u + sg, maxRow) * 32u + lane];
+
+    // 2. Online log2-domain softmax (16-lane half-wave reductions).
+    // Manually unrolled per query row (QI = 0..3) with inline wave-uniform O
+    // rescale and immediate FP16 packing (ph0..3) so neither o[4][16] nor alpha
+    // stays Function-scoped and peak VGPR demand stays well below 128 (0 spills).
+#define SOFTMAX_FULL(QI, PH) { \
+      float v0 = s[QI][0] * scale, v1 = s[QI][1] * scale; \
+      float v2 = s[QI][2] * scale, v3 = s[QI][3] * scale; \
+      float mx = max(max(v0, v1), max(v2, v3)); \
+      mx = max(mx, subgroupShuffleXor(mx, 8)); \
+      mx = max(mx, subgroupShuffleXor(mx, 4)); \
+      mx = max(mx, subgroupShuffleXor(mx, 2)); \
+      mx = max(mx, subgroupShuffleXor(mx, 1)); \
+      float mn = max(m[QI], mx); \
+      float a = (m[QI] <= -1e29) ? 0.0 : exp2(m[QI] - mn); \
+      v0 = exp2(v0 - mn); v1 = exp2(v1 - mn); \
+      v2 = exp2(v2 - mn); v3 = exp2(v3 - mn); \
+      PH = f16vec4(float16_t(v0), float16_t(v1), float16_t(v2), float16_t(v3)); \
+      float rs = (v0 + v1) + (v2 + v3); \
+      rs += subgroupShuffleXor(rs, 8); \
+      rs += subgroupShuffleXor(rs, 4); \
+      rs += subgroupShuffleXor(rs, 2); \
+      rs += subgroupShuffleXor(rs, 1); \
+      l[QI] = l[QI] * a + rs; \
+      m[QI] = mn; \
+      if (kb > kbStart && subgroupAny(a < 1.0)) { \
+        [[unroll]] for (uint d = 0u; d < 16u; ++d) o[QI][d] *= a; \
+      } \
+    }
+
+#define SOFTMAX_MASK(QI, PH) { \
+      uint qRow = q0_s + uint(QI); \
+      bool ok = qRow < rows; \
+      uint qpos = firstPos + min(qRow, rows - 1u); \
+      float v0 = (ok && k0 +  0u <= qpos) ? s[QI][0] * scale : -1e30; \
+      float v1 = (ok && k0 + 16u <= qpos) ? s[QI][1] * scale : -1e30; \
+      float v2 = (ok && k0 + 32u <= qpos) ? s[QI][2] * scale : -1e30; \
+      float v3 = (ok && k0 + 48u <= qpos) ? s[QI][3] * scale : -1e30; \
+      float mx = max(max(v0, v1), max(v2, v3)); \
+      mx = max(mx, subgroupShuffleXor(mx, 8)); \
+      mx = max(mx, subgroupShuffleXor(mx, 4)); \
+      mx = max(mx, subgroupShuffleXor(mx, 2)); \
+      mx = max(mx, subgroupShuffleXor(mx, 1)); \
+      float mn = max(m[QI], mx); \
+      float a = (m[QI] <= -1e29 || mn <= -1e29) ? 0.0 : exp2(m[QI] - mn); \
+      v0 = (v0 <= -1e29) ? 0.0 : exp2(v0 - mn); \
+      v1 = (v1 <= -1e29) ? 0.0 : exp2(v1 - mn); \
+      v2 = (v2 <= -1e29) ? 0.0 : exp2(v2 - mn); \
+      v3 = (v3 <= -1e29) ? 0.0 : exp2(v3 - mn); \
+      PH = f16vec4(float16_t(v0), float16_t(v1), float16_t(v2), float16_t(v3)); \
+      float rs = (v0 + v1) + (v2 + v3); \
+      rs += subgroupShuffleXor(rs, 8); \
+      rs += subgroupShuffleXor(rs, 4); \
+      rs += subgroupShuffleXor(rs, 2); \
+      rs += subgroupShuffleXor(rs, 1); \
+      l[QI] = l[QI] * a + rs; \
+      m[QI] = mn; \
+      if (kb > kbStart && subgroupAny(a < 1.0)) { \
+        [[unroll]] for (uint d = 0u; d < 16u; ++d) o[QI][d] *= a; \
+      } \
+    }
+
+    f16vec4 ph0, ph1, ph2, ph3;
+    if (kb < nFull) {
+      SOFTMAX_FULL(0, ph0)
+      SOFTMAX_FULL(1, ph1)
+      SOFTMAX_FULL(2, ph2)
+      SOFTMAX_FULL(3, ph3)
+    } else {
+      uint q0_s = waveQHalf * 8u + qg * 4u;
+      uint k0 = kbBase + sub;
+      SOFTMAX_MASK(0, ph0)
+      SOFTMAX_MASK(1, ph1)
+      SOFTMAX_MASK(2, ph2)
+      SOFTMAX_MASK(3, ph3)
+    }
+#undef SOFTMAX_FULL
+#undef SOFTMAX_MASK
+
+    // Store P[4 queries][64 keys] in FP16 to bank-conflict-free Ps LDS.
+    Ps[sg][qg][0u * 16u + sub] = f16vec4(ph0.x, ph1.x, ph2.x, ph3.x);
+    Ps[sg][qg][1u * 16u + sub] = f16vec4(ph0.y, ph1.y, ph2.y, ph3.y);
+    Ps[sg][qg][2u * 16u + sub] = f16vec4(ph0.z, ph1.z, ph2.z, ph3.z);
+    Ps[sg][qg][3u * 16u + sub] = f16vec4(ph0.w, ph1.w, ph2.w, ph3.w);
+
+    // Wait for all waves to finish reading K from KV, then stage V into KV.
+    barrier();
+    KV[( 0u + sg) * RS8 + lane] = vr0;
+    KV[(16u + sg) * RS8 + lane] = vr1;
+    KV[(32u + sg) * RS8 + lane] = vr2;
+    KV[(48u + sg) * RS8 + lane] = vr3;
+    barrier();
+
+    // Branchless next-K prefetch overlapped with PV FMAs (kills prior nk live range).
+    uint nkbBase = min(kb + 1u, nkb - 1u) * 64u;
+    nk0 = K8.v[min(nkbBase +  0u + sg, maxRow) * 32u + lane];
+    nk1 = K8.v[min(nkbBase + 16u + sg, maxRow) * 32u + lane];
+    nk2 = K8.v[min(nkbBase + 32u + sg, maxRow) * 32u + lane];
+    nk3 = K8.v[min(nkbBase + 48u + sg, maxRow) * 32u + lane];
+
+    // 3. PV: 4 queries x 16 dims per lane over BN = 64 keys (64 FMAs / key).
+    [[dont_unroll]] for (uint k = 0u; k < 64u; ++k) {
+      f16vec4 pw = Ps[sg][qg][k];
+      H8 v0 = KV[k * RS8 + sub];
+      H8 v1 = KV[k * RS8 + 16u + sub];
+      float p0 = float(pw.x), p1 = float(pw.y), p2 = float(pw.z), p3 = float(pw.w);
+
+      o[0][ 0] = fma(p0, float(v0.a.x), o[0][ 0]); o[0][ 1] = fma(p0, float(v0.a.y), o[0][ 1]);
+      o[0][ 2] = fma(p0, float(v0.a.z), o[0][ 2]); o[0][ 3] = fma(p0, float(v0.a.w), o[0][ 3]);
+      o[0][ 4] = fma(p0, float(v0.b.x), o[0][ 4]); o[0][ 5] = fma(p0, float(v0.b.y), o[0][ 5]);
+      o[0][ 6] = fma(p0, float(v0.b.z), o[0][ 6]); o[0][ 7] = fma(p0, float(v0.b.w), o[0][ 7]);
+      o[0][ 8] = fma(p0, float(v1.a.x), o[0][ 8]); o[0][ 9] = fma(p0, float(v1.a.y), o[0][ 9]);
+      o[0][10] = fma(p0, float(v1.a.z), o[0][10]); o[0][11] = fma(p0, float(v1.a.w), o[0][11]);
+      o[0][12] = fma(p0, float(v1.b.x), o[0][12]); o[0][13] = fma(p0, float(v1.b.y), o[0][13]);
+      o[0][14] = fma(p0, float(v1.b.z), o[0][14]); o[0][15] = fma(p0, float(v1.b.w), o[0][15]);
+
+      o[1][ 0] = fma(p1, float(v0.a.x), o[1][ 0]); o[1][ 1] = fma(p1, float(v0.a.y), o[1][ 1]);
+      o[1][ 2] = fma(p1, float(v0.a.z), o[1][ 2]); o[1][ 3] = fma(p1, float(v0.a.w), o[1][ 3]);
+      o[1][ 4] = fma(p1, float(v0.b.x), o[1][ 4]); o[1][ 5] = fma(p1, float(v0.b.y), o[1][ 5]);
+      o[1][ 6] = fma(p1, float(v0.b.z), o[1][ 6]); o[1][ 7] = fma(p1, float(v0.b.w), o[1][ 7]);
+      o[1][ 8] = fma(p1, float(v1.a.x), o[1][ 8]); o[1][ 9] = fma(p1, float(v1.a.y), o[1][ 9]);
+      o[1][10] = fma(p1, float(v1.a.z), o[1][10]); o[1][11] = fma(p1, float(v1.a.w), o[1][11]);
+      o[1][12] = fma(p1, float(v1.b.x), o[1][12]); o[1][13] = fma(p1, float(v1.b.y), o[1][13]);
+      o[1][14] = fma(p1, float(v1.b.z), o[1][14]); o[1][15] = fma(p1, float(v1.b.w), o[1][15]);
+
+      o[2][ 0] = fma(p2, float(v0.a.x), o[2][ 0]); o[2][ 1] = fma(p2, float(v0.a.y), o[2][ 1]);
+      o[2][ 2] = fma(p2, float(v0.a.z), o[2][ 2]); o[2][ 3] = fma(p2, float(v0.a.w), o[2][ 3]);
+      o[2][ 4] = fma(p2, float(v0.b.x), o[2][ 4]); o[2][ 5] = fma(p2, float(v0.b.y), o[2][ 5]);
+      o[2][ 6] = fma(p2, float(v0.b.z), o[2][ 6]); o[2][ 7] = fma(p2, float(v0.b.w), o[2][ 7]);
+      o[2][ 8] = fma(p2, float(v1.a.x), o[2][ 8]); o[2][ 9] = fma(p2, float(v1.a.y), o[2][ 9]);
+      o[2][10] = fma(p2, float(v1.a.z), o[2][10]); o[2][11] = fma(p2, float(v1.a.w), o[2][11]);
+      o[2][12] = fma(p2, float(v1.b.x), o[2][12]); o[2][13] = fma(p2, float(v1.b.y), o[2][13]);
+      o[2][14] = fma(p2, float(v1.b.z), o[2][14]); o[2][15] = fma(p2, float(v1.b.w), o[2][15]);
+
+      o[3][ 0] = fma(p3, float(v0.a.x), o[3][ 0]); o[3][ 1] = fma(p3, float(v0.a.y), o[3][ 1]);
+      o[3][ 2] = fma(p3, float(v0.a.z), o[3][ 2]); o[3][ 3] = fma(p3, float(v0.a.w), o[3][ 3]);
+      o[3][ 4] = fma(p3, float(v0.b.x), o[3][ 4]); o[3][ 5] = fma(p3, float(v0.b.y), o[3][ 5]);
+      o[3][ 6] = fma(p3, float(v0.b.z), o[3][ 6]); o[3][ 7] = fma(p3, float(v0.b.w), o[3][ 7]);
+      o[3][ 8] = fma(p3, float(v1.a.x), o[3][ 8]); o[3][ 9] = fma(p3, float(v1.a.y), o[3][ 9]);
+      o[3][10] = fma(p3, float(v1.a.z), o[3][10]); o[3][11] = fma(p3, float(v1.a.w), o[3][11]);
+      o[3][12] = fma(p3, float(v1.b.x), o[3][12]); o[3][13] = fma(p3, float(v1.b.y), o[3][13]);
+      o[3][14] = fma(p3, float(v1.b.z), o[3][14]); o[3][15] = fma(p3, float(v1.b.w), o[3][15]);
+    }
+    barrier();
+  }
+
+  // Epilogue: direct coalesced register-to-global writes (no LDS staging).
+  if (headLocal >= G) return;
+  uint q0 = waveQHalf * 8u + qg * 4u;
+  uint dim0 = sub * 8u;
+  uint dim1 = 128u + sub * 8u;
+
+  if (SPLIT != 0u) {
+    uint64_t zBase = uint64_t(gl_WorkGroupID.z) * p.T;
+    [[unroll]] for (uint qi = 0u; qi < 4u; ++qi) {
+      uint qRow = q0 + qi;
+      if (qRow < rows) {
+        uint t = tok0 + qRow;
+        uint64_t rowBase = p.part + ((zBase + t) * p.nh + h) * 258u * 4u;
+        if (sub == 0u) {
+          F32 hdr = F32(rowBase);
+          hdr.v[0] = m[qi];
+          hdr.v[1] = l[qi];
+        }
+        F4(rowBase + (2u + dim0) * 4u).v[0] = vec4(o[qi][ 0], o[qi][ 1], o[qi][ 2], o[qi][ 3]);
+        F4(rowBase + (6u + dim0) * 4u).v[0] = vec4(o[qi][ 4], o[qi][ 5], o[qi][ 6], o[qi][ 7]);
+        F4(rowBase + (2u + dim1) * 4u).v[0] = vec4(o[qi][ 8], o[qi][ 9], o[qi][10], o[qi][11]);
+        F4(rowBase + (6u + dim1) * 4u).v[0] = vec4(o[qi][12], o[qi][13], o[qi][14], o[qi][15]);
+      }
+    }
+    return;
+  }
+
+  [[unroll]] for (uint qi = 0u; qi < 4u; ++qi) {
+    uint qRow = q0 + qi;
+    if (qRow < rows) {
+      uint t = tok0 + qRow;
+      float inv = (l[qi] > 0.0) ? (1.0 / l[qi]) : 0.0;
+      uint64_t gRow = p.gate + (uint64_t(t) * p.gateStride + h * 256u) * 4u;
+      vec4 g0 = F4(gRow + dim0 * 4u).v[0];
+      vec4 g1 = F4(gRow + (dim0 + 4u) * 4u).v[0];
+      vec4 g2 = F4(gRow + dim1 * 4u).v[0];
+      vec4 g3 = F4(gRow + (dim1 + 4u) * 4u).v[0];
+      vec4 v0 = vec4(o[qi][ 0], o[qi][ 1], o[qi][ 2], o[qi][ 3]) * inv / (vec4(1.0) + exp(-g0));
+      vec4 v1 = vec4(o[qi][ 4], o[qi][ 5], o[qi][ 6], o[qi][ 7]) * inv / (vec4(1.0) + exp(-g1));
+      vec4 v2 = vec4(o[qi][ 8], o[qi][ 9], o[qi][10], o[qi][11]) * inv / (vec4(1.0) + exp(-g2));
+      vec4 v3 = vec4(o[qi][12], o[qi][13], o[qi][14], o[qi][15]) * inv / (vec4(1.0) + exp(-g3));
+      if (OUT_FP16 != 0u) {
+        v0 = clamp(v0, vec4(-65504.0), vec4(65504.0));
+        v1 = clamp(v1, vec4(-65504.0), vec4(65504.0));
+        v2 = clamp(v2, vec4(-65504.0), vec4(65504.0));
+        v3 = clamp(v3, vec4(-65504.0), vec4(65504.0));
+        uint64_t oRow = p.out_ + (uint64_t(t) * p.nh * 256u + h * 256u) * 2u;
+        V4(oRow + dim0 * 2u).v[0] = uvec4(packHalf2x16(v0.xy), packHalf2x16(v0.zw),
+                                          packHalf2x16(v1.xy), packHalf2x16(v1.zw));
+        V4(oRow + dim1 * 2u).v[0] = uvec4(packHalf2x16(v2.xy), packHalf2x16(v2.zw),
+                                          packHalf2x16(v3.xy), packHalf2x16(v3.zw));
+      } else {
+        uint64_t oRow = p.out_ + (uint64_t(t) * p.nh * 256u + h * 256u) * 4u;
+        F4(oRow + dim0 * 4u).v[0] = v0;
+        F4(oRow + (dim0 + 4u) * 4u).v[0] = v1;
+        F4(oRow + dim1 * 4u).v[0] = v2;
+        F4(oRow + (dim1 + 4u) * 4u).v[0] = v3;
+      }
+    }
+  }
+}
