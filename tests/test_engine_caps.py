@@ -37,8 +37,8 @@ class TestEngineCaps(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("build/engine", message)
         self.assertIn("Rebuild with: make -j$(nproc)", message)
-        self.proc.kill.assert_called_once_with()
-        self.proc.wait.assert_called_once_with()
+        self.proc.terminate.assert_called_once_with()
+        self.proc.wait.assert_called_once_with(timeout=5)
 
     def test_engine_without_force_token_cap_is_refused(self):
         with self.assertRaises(RuntimeError):
