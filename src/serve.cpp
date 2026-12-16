@@ -6,7 +6,7 @@
 //   {"op":"feed","ids":[...]}             -> {"pos":..}  (consumes the tokens)
 //   {"op":"begin","stop":[ids],"temperature":..,"top_k":..,"top_p":..,
 //    "min_p":..,"presence_penalty":..,"repetition_penalty":..,"seed":..}  -> sampling for a request
-//   {"op":"next"} -> {"tok":id,"consumed":bool,"pos":..}
+//   {"op":"next"[,"force_token":id]}  -> {"tok":id,"consumed":bool,"pos":..}
 //   {"op":"next_spec","max":N} -> {"toks":[...],"consumed":[...],"pos":..,"drafted":..,"accepted":..}
 #include "serve.hpp"
 
@@ -77,7 +77,8 @@ int serve_stdio(Model &m) {
   std::unordered_set<uint32_t> stop, seen;
   std::optional<uint32_t> pendingTok;
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
-         {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()}});
+         {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
+         {"caps", {{"force_token", true}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -87,7 +88,7 @@ int serve_stdio(Model &m) {
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
-               {"vision", m.vision_enabled()}});
+               {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}}}});
       } else if (op == "reset") {
         m.reset();
         pendingTok.reset();
@@ -189,8 +190,31 @@ int serve_stdio(Model &m) {
         const auto &logits = m.current_logits();
         if (logits.empty())
           throw std::runtime_error("next before any feed");
+        // Optional forced token, fully validated before any state changes.
+        std::optional<uint32_t> forced;
+        if (r.contains("force_token")) {
+          const auto &ft = r["force_token"];
+          if (!ft.is_number_integer())
+            throw std::runtime_error("force_token must be an integer");
+          if (pendingTok)
+            throw std::runtime_error("force_token not allowed with pending token");
+          const uint64_t vocab = m.config().vocab;
+          if (ft.is_number_unsigned()) {
+            const uint64_t id = ft.get<uint64_t>();
+            if (id >= vocab)
+              throw std::runtime_error("force_token out of range");
+            forced = uint32_t(id);
+          } else {
+            const int64_t id = ft.get<int64_t>();
+            if (id < 0 || uint64_t(id) >= vocab)
+              throw std::runtime_error("force_token out of range");
+            forced = uint32_t(id);
+          }
+        }
         uint32_t tok;
-        if (pendingTok) {
+        if (forced) {
+          tok = *forced;
+        } else if (pendingTok) {
           tok = *pendingTok;
           pendingTok.reset();
         } else {

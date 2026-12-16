@@ -24,6 +24,7 @@ Key `serve.py` flags:
 - `--cache-dir ~/.cache/shifter-780m` (set empty `""` to disable disk prefix cache persistence)
 - `--spec-k N`, `--mtp-vocab V` (`--spec-k 0` disables speculative decoding)
 - `--no-thinking` (default thinking off when requests omit `enable_thinking` / `reasoning_effort`)
+- `--reasoning-budget N` (Qwen4 reasoning token budget, default `-1` for unlimited)
 - `--no-preserve-thinking` (strip `<think>` blocks from earlier assistant turns instead of keeping them for KV prefix cache reuse)
 
 Only one request runs at a time; ephemeral background utility prompts (such as title generation) run without clobbering the live KV cache.
@@ -46,6 +47,16 @@ Recommended Qwen3.6-35B-A3B presets from Hugging Face:
 | **Precise coding** (default) | on | `0.6` | `0.95` | `20` | `0.0` | `0.0` | `1.0` |
 | **General reasoning** | on | `1.0` | `0.95` | `20` | `0.0` | `1.5` | `1.0` |
 | **Non-thinking / instruct** | off (`enable_thinking: false`) | `0.7` | `0.8` | `20` | `0.0` | `1.5` | `1.0` |
+
+### Qwen4 reasoning budget
+
+Set the top-level `/v1/chat/completions` JSON field `"reasoning_budget_tokens": N` to override `--reasoning-budget N`. If absent, the request inherits the server default; `-1` explicitly means unlimited. A value of `0` immediately closes the reasoning block already opened by the Qwen4 prompt, while a positive value limits sampled reasoning tokens in that first block. The budget does not enable thinking, and thinking-off behavior is unchanged.
+
+Finite budgets only support the first Qwen4 prompt-opened block and the canonical close from the loaded tokenizer. Explicit finite budgets on unsupported or ephemeral utility requests are rejected; ephemeral requests do not inherit a finite server default. A finite CLI budget is unsupported for non-Qwen4 models. Raw completions and the standalone engine CLI are unaffected.
+
+Speculative decoding stays on under a budget when stops do not disable it. While the thinking block is open, each speculative round is capped at the remaining budget minus one token, because a round can leave one sampled token pending and a token can't be forced while one is; the last budget token is decoded plain (`next`) and the close is then forced. Once the close token is committed, rounds are uncapped for the answer. The close consumes a completion token, so leave enough `max_completion_tokens` for the close and an answer. EOS, a user stop, or capacity can end generation first, and an answer is not guaranteed.
+
+`serve.py` checks a `caps` handshake with the engine at startup, so rebuild `build/engine` with `make -j$(nproc)` after pulling; a stale binary makes the server refuse to start.
 
 ---
 

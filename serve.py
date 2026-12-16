@@ -129,7 +129,16 @@ class Engine:
         hello = self.read()
         if not hello.get("ready"):
             raise RuntimeError(f"engine failed to start: {hello}")
+        # Any future engine protocol feature the server depends on: add a key under
+        # caps in src/serve.cpp and check it here the same way.
+        if not (hello.get("caps") or {}).get("force_token"):
+            self.p.kill()
+            self.p.wait()
+            raise RuntimeError(
+                f"engine binary {engine} is stale: it lacks force_token support (reasoning budget). "
+                f"Rebuild with: make -j$(nproc)")
         self.capacity = hello["capacity"]
+        self.vocab = hello.get("vocab", 0)
         self.spec_k = int(hello.get("spec_k", 0))
         self.vision = bool(hello.get("vision", False))
         self.eos = tuple(eos)
@@ -602,34 +611,73 @@ class Engine:
                 self.tokens = []
                 self.active = {}
 
-    def generate(self, max_tokens, sampling, allow_spec=True):
+    def generate(self, max_tokens, sampling, allow_spec=True, reasoning_budget=None,
+                 budget_active=None, budget_left=None):
         """Yield generated token ids. A stop token is yielded last, not consumed;
-        the caller may stop iterating at any point."""
+        the caller may stop iterating at any point.
+
+        With reasoning_budget (a zero-arg callable returning None or a token id to
+        force) every item is (token id, consumed). While budget_active (a zero-arg
+        callable) is true, decoding is plain `next`, or speculative rounds when
+        budget_left (a zero-arg callable returning the tokens left) says two or more
+        are left: each round is then capped at left - 1, because a round can leave one
+        sampled token pending and the worker refuses force_token while one is, so the
+        last budget token (the pending one, if any) goes through plain `next` before
+        the close is forced. Once the budget is inactive, decoding falls through to
+        uncapped speculative rounds for the rest of the reply."""
         self.last_spec = (0, 0, 0)
         self.call(op="begin", stop=list(self.eos), **sampling)
-        if self.spec_k > 0 and allow_spec:
-            emitted = rounds = accepted = drafted = 0
+        emitted = rounds = accepted = drafted = 0
+        use_spec = self.spec_k > 0 and allow_spec
+
+        def spec_round(cap):
+            nonlocal rounds, accepted, drafted
+            msg = self.call(op="next_spec", max=cap)
+            toks, cons = msg["toks"], msg["consumed"]
+            for tok, c in zip(toks, cons):
+                if c:
+                    self.tokens.append(tok)
+            rounds += 1
+            accepted += msg.get("accepted", 0)
+            drafted += msg.get("drafted", 0)
+            self.last_spec = (rounds, accepted, drafted)
+            return list(zip(toks, cons))
+
+        if reasoning_budget is not None:
             while emitted < max_tokens:
-                msg = self.call(op="next_spec", max=max_tokens - emitted)
-                toks, cons = msg["toks"], msg["consumed"]
-                for tok, c in zip(toks, cons):
-                    if c:
-                        self.tokens.append(tok)
-                rounds += 1
-                accepted += msg.get("accepted", 0)
-                drafted += msg.get("drafted", 0)
-                self.last_spec = (rounds, accepted, drafted)
-                for tok, c in zip(toks, cons):
+                force = reasoning_budget()
+                left = budget_left() if budget_left is not None else 0
+                if use_spec and force is None and left >= 2:
+                    for tok, c in spec_round(min(max_tokens - emitted, left - 1)):
+                        emitted += 1
+                        yield tok, c
+                        if not c:
+                            return
+                else:
+                    msg = self.call(op="next", force_token=force) if force is not None else self.call(op="next")
+                    if msg["consumed"]:
+                        self.tokens.append(msg["tok"])
                     emitted += 1
-                    yield tok
+                    yield msg["tok"], msg["consumed"]
+                    if not msg["consumed"]:
+                        return
+                if budget_active is not None and not budget_active():
+                    break
+        if use_spec:
+            while emitted < max_tokens:
+                for tok, c in spec_round(max_tokens - emitted):
+                    emitted += 1
+                    yield (tok, c) if reasoning_budget is not None else tok
                     if not c:
                         return
         else:
-            for _ in range(max_tokens):
+            while emitted < max_tokens:
                 msg = self.call(op="next")
                 if msg["consumed"]:
                     self.tokens.append(msg["tok"])
-                yield msg["tok"]
+                emitted += 1
+                item = (msg["tok"], msg["consumed"]) if reasoning_budget is not None else msg["tok"]
+                yield item
                 if not msg["consumed"]:
                     return
 
@@ -1045,6 +1093,9 @@ class Model:
         tmpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tmpl_src)
         self.template = env.from_string(tmpl_src)
         self.name = args.name or default_name
+        self.reasoning_budget = getattr(args, "reasoning_budget", -1)
+        if self.reasoning_budget >= 0 and not self.is_qwen4:
+            raise ValueError("--reasoning-budget requires a Qwen4 model")
         self.default_thinking = False if args.no_thinking else None
         self.preserve_thinking = not args.no_preserve_thinking
         spec_k = (7 if args.draft else 3) if args.spec_k is None else args.spec_k
@@ -1336,8 +1387,39 @@ class Model:
         keys, spans = self._encode_with_sentinels(prompt, sentinels)
         return prompt, keys, spans, msgs_sub, sentinels
 
-    def prepare_chat(self, body, ephemeral=False):
-        tkw = self.template_kwargs(body, ephemeral=ephemeral)
+    def chat_reasoning_budget(self, body, ephemeral):
+        cap = body.get("reasoning_budget_tokens", -1 if ephemeral else self.reasoning_budget)
+        if type(cap) is not int or cap < -1:
+            raise ValueError("reasoning_budget_tokens must be an integer >= -1")
+        if cap >= 0 and (ephemeral or not self.is_qwen4):
+            raise ValueError("reasoning_budget_tokens requires a non-ephemeral Qwen4 chat request")
+        return cap
+
+    def reasoning_close_token(self, prompt, ids, tkw):
+        thinking_off = tkw.get("enable_thinking") is False or tkw.get("reasoning_effort") == "off"
+        if thinking_off:
+            if prompt.endswith(("<think>", "<think>\n")):
+                raise ValueError("Qwen4 template opens a thinking block with thinking disabled")
+            return None
+        opener = "<|im_start|>assistant\n<think>"
+        if not prompt.endswith((opener, opener + "\n")):
+            raise ValueError("reasoning_budget_tokens requires a Qwen4 assistant thinking prefix")
+        encode = lambda text: self.tok.encode(text, add_special_tokens=False).ids
+        open_ids, close_ids = encode("<think>"), encode("</think>")
+        if (len(open_ids) != 1 or len(close_ids) != 1 or open_ids == close_ids
+                or not all(0 <= tok < self.engine.vocab for tok in open_ids + close_ids)
+                or close_ids[0] in self.eos
+                or self.tok.decode(open_ids, skip_special_tokens=False) != "<think>"
+                or self.tok.decode(close_ids, skip_special_tokens=False) != "</think>"):
+            raise ValueError("reasoning_budget_tokens requires single-token Qwen4 thinking markers")
+        tail = open_ids + (encode("\n") if prompt.endswith("\n") else [])
+        if ids[-len(tail):] != tail:
+            raise ValueError("Qwen4 assistant thinking prefix does not end in the expected tokens")
+        return close_ids[0]
+
+    def prepare_chat(self, body, ephemeral=False, *, tkw=None):
+        if tkw is None:
+            tkw = self.template_kwargs(body, ephemeral=ephemeral)
         preserve = tkw.pop("preserve_thinking", True) if self.is_inkling else True
         msgs = normalize_messages(body["messages"])
         if self.is_inkling and not preserve:
@@ -1682,8 +1764,12 @@ class Model:
         return split, sys_split, query_split
 
     def run(self, prompt_ids, body, split=None, sys_split=None, query_split=None, ephemeral=False,
-            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None):
-        """Yield (delta_text, finish) pieces; holds the engine lock throughout."""
+            skip_special_tokens=None, on_progress=None, images=None, comp_ctx=None,
+            reasoning_budget=None):
+        """Yield (delta_text, finish) pieces; holds the engine lock throughout.
+
+        reasoning_budget is None or (remaining_tokens, close_token_id); while it is
+        active, consumed samples are charged and the close token is forced at zero."""
         if skip_special_tokens is None:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
@@ -1691,6 +1777,14 @@ class Model:
         if isinstance(stops, str):
             stops = [stops]
         e = self.engine
+        budget = None
+        close_text = "</think" + ">"
+        if reasoning_budget is not None and not ephemeral:
+            left, close_id = reasoning_budget
+            budget = {"active": True, "left": int(left)}
+
+            def force_token():
+                return close_id if budget["active"] and budget["left"] <= 0 else None
         with e.lock:
             t0 = time.time()
             limit = min(max_tokens, e.capacity - len(prompt_ids) - 1)
@@ -1703,30 +1797,49 @@ class Model:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
                                 query_split=query_split, progress_cb=on_progress, images=images)
                 t1 = time.time()
-                gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
+                gen = e.generate(limit, self.sampling(body), allow_spec=not stops,
+                                 reasoning_budget=force_token if budget is not None else None,
+                                 budget_active=(lambda: budget["active"]) if budget is not None else None,
+                                 budget_left=(lambda: budget["left"]) if budget is not None else None)
             out, text, finish = [], "", "length"
             # Incremental detokenization over a short window (prefix/read offsets).
             pre, rd = 0, 0
             try:
-                for tok in gen:
+                for item in gen:
+                    tok, consumed = item if budget is not None else (item, True)
                     if t1 is None:
                         t1 = time.time()
                     if tok in self.eos:
                         finish = "stop"
                         break
+                    if not consumed:
+                        break
                     out.append(tok)
+                    canonical_close = budget is not None and budget["active"] and tok == close_id
+                    if budget is not None and budget["active"] and not canonical_close:
+                        budget["left"] -= 1
                     prev = self.tok.decode(out[pre:rd], skip_special_tokens=skip_special_tokens)
                     cur = self.tok.decode(out[pre:], skip_special_tokens=skip_special_tokens)
-                    if len(cur) <= len(prev) or cur.endswith("\ufffd"):
-                        continue
                     delta = cur[len(prev):]
-                    pre, rd = rd, len(out)
+                    if canonical_close:
+                        # Flush buffered bytes at the committed close before resuming answer decoding.
+                        if not cur.startswith(prev) or not delta.endswith(close_text):
+                            delta = self.tok.decode(out[rd:-1], skip_special_tokens=skip_special_tokens) + close_text
+                        pre = rd = len(out)
+                        budget["active"] = False
+                    else:
+                        if not delta or cur.endswith("\ufffd"):
+                            continue
+                        pre, rd = rd, len(out)
                     full = text + delta
                     cut = min((full.find(s, max(0, len(text) - len(s))) for s in stops if s in full), default=-1)
                     if cut >= 0:
                         yield full[len(text):cut], None
                         finish = "stop"
                         break
+                    if budget is not None and budget["active"] and (
+                            close_text in full[max(0, len(text) - len(close_text) + 1):]):
+                        budget["active"] = False
                     yield delta, None
                     text = full
             finally:
@@ -1859,7 +1972,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_locked(self, body, ephemeral):
         m = self.model
-        prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral)
+        cap = m.chat_reasoning_budget(body, ephemeral)
+        tkw = m.template_kwargs(body, ephemeral=ephemeral) if cap >= 0 else None
+        prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral, tkw=tkw)
+        budget = None
+        if cap >= 0:
+            close_token = m.reasoning_close_token(prompt, ids, tkw)
+            if close_token is not None:
+                budget = (cap, close_token)
         comp_ctx = (prep_ctx[2], prep_ctx[3])
         thinking = prompt.endswith(("<think>\n", "<think>"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
@@ -1934,7 +2054,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
                                 query_split=query_split, ephemeral=ephemeral,
-                                on_progress=on_progress, images=images, comp_ctx=comp_ctx):
+                                on_progress=on_progress, images=images, comp_ctx=comp_ctx,
+                                reasoning_budget=budget):
             text += delta
             if fin:
                 finish = fin
@@ -2056,6 +2177,8 @@ def main():
     ap.add_argument("--capacity", type=int, default=204800)
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
+    ap.add_argument("--reasoning-budget", type=int, default=-1,
+                    help="Limit generated reasoning tokens on Qwen4 chat requests (-1 is unlimited)")
     ap.add_argument("--no-thinking", action="store_true",
                     help="Default thinking off when requests do not set enable_thinking or reasoning_effort")
     ap.add_argument("--no-preserve-thinking", action="store_true",
@@ -2087,6 +2210,8 @@ def main():
     ap.add_argument("--report-effective-usage", action="store_true",
                     help="Report post-compaction effective tokens in OpenAI usage.prompt_tokens")
     args = ap.parse_args()
+    if args.reasoning_budget < -1:
+        ap.error("--reasoning-budget must be >= -1")
     try:
         os.nice(10)
     except OSError:
