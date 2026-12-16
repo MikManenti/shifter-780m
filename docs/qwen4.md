@@ -33,6 +33,11 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.86 GiB` resident with 65K 
 | **Decode + lossless MTP (`K=3`), `1K` / `4K` (`ids`)** | — | **39.3 / 40.4 tok/s** (`2.65 / 2.95 tok/rnd`, `76.7% / 74.3%` accept) | `--mtp-vocab 65536`, `2.39 ms` GPU / `2.89 ms` wall (`79.7%` step-1, `52.4%` chain-2, `32.3%` chain-3) |
 | **Decode + lossless MTP (`K=3`), `1.5K` (WikiText-2) / `8K` (`ids8000`)** | — | **31.7 / 33.4 tok/s** | `2.05 / 2.15 tok/rnd` (`51.6% / 61.8%` accept) |
 
+**If prefill is well below these numbers,** compare wall time with GPU time: `build/engine --prefill --timing` prints both. Wall time far above the GPU `total` means the engram reads are the bottleneck, not the GPU. Prefill reads on the order of 100k random 136-byte rows at 8K, so the filesystem under the engram matters:
+
+- **ZFS:** keep the engram on a dataset with a small `recordsize` (16K) and compression off. With `recordsize=1M`, every row read costs about 170 µs even from ARC; on a 780M box that cut 8K prefill from ~810 to ~300 tok/s ([#2](https://github.com/busterwood/shifter-780m/issues/2)). On OpenZFS 2.2+, `cp` block-clones the file and keeps the old record size: copy it with `dd` or another tool that rewrites the data.
+- Compressed filesystems and network storage may have the same problem (not measured): a plain local NVMe filesystem is the safe choice.
+
 ---
 
 ## Kernel and architectural breakdown
