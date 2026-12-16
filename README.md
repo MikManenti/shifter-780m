@@ -196,9 +196,9 @@ Built on the shoulders of:
 
 Community performance & reliability contributions:
 
-- **[`@MikManenti`](https://github.com/MikManenti)** for `gemv_i8` 8-load ILP unrolling (#12), 2-token MoE verify & LDS-staged BF16 router GEMVs (#22), opt-in `ENGINE_DENSE_SQ=4/5` dense projection quantization (#13), opt-in `ENGINE_KV_Q8=1` Q8 KV cache (#19), sparse KV/QSA GTT fallback (#10), custom `ENGINE_MTP_VOCAB_FILE` language shortlists (#26), and schema-aware tool-call string argument parsing (#20).
-- **[`@crisco-13`](https://github.com/crisco-13)** for batched `pread()`-sourced staged EXL3 weight uploads cutting cold-start load time nearly in half (#31).
-- **[`@luispabon`](https://github.com/luispabon)** for per-layer ViT submissions fixing large-image GPU watchdog timeouts (#25) and opt-in Qwen4 reasoning token budgets (#28).
+- **[`@MikManenti`](https://github.com/MikManenti)** for `gemv_i8` 8-load ILP unrolling (#12), 2-token MoE verify & LDS-staged BF16 router GEMVs (#22), opt-in `ENGINE_DENSE_SQ=4/5` dense projection quantization (#13), opt-in `ENGINE_KV_Q8=1` Q8 KV cache (#19), sparse KV/QSA GTT fallback (#10), custom `ENGINE_MTP_VOCAB_FILE` language shortlists (#26), schema-aware tool-call string argument parsing (#20), and parked conversations + stall watchdog (#23).
+- **[`@crisco-13`](https://github.com/crisco-13)** for batched `pread()`-sourced staged EXL3 weight uploads cutting cold-start load time nearly in half (#31) and opt-in prefill preemption + abort prefix-cache recovery (#27).
+- **[`@luispabon`](https://github.com/luispabon)** for per-layer ViT submissions fixing large-image GPU watchdog timeouts (#25), opt-in Qwen4 reasoning token budgets (#28), and automatic worker recovery after GPU context loss (#17).
 - **[`@takoa`](https://github.com/takoa)** for fixing the inter-subgroup `sRem` race and partial-wave streaming histogram overcount in QSA Top-K (#30).
 
 Apache License 2.0 — see [`LICENSE`](LICENSE). Third-party `third_party/nlohmann/json.hpp` is MIT-licensed.

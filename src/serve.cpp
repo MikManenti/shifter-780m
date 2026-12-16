@@ -78,7 +78,7 @@ int serve_stdio(Model &m) {
   std::optional<uint32_t> pendingTok;
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
-         {"caps", {{"force_token", true}}}});
+         {"kv_row_bytes", m.kv_row_bytes()}, {"caps", {{"force_token", true}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
