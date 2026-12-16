@@ -1,0 +1,14 @@
+[project]
+name = "shifter-780m"
+version = "0.0.0"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "tokenizers<1",
+    "jinja2",
+    "pillow",
+    "huggingface-hub",
+]
+
+[tool.uv]
+package = false
