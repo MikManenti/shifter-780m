@@ -353,6 +353,18 @@ Bytes Checkpoint::tensor(const std::string &name) const {
   return {base_ + it->second.first, it->second.second};
 }
 
+bool Checkpoint::shard_locate(const void *ptr, int &fd, std::size_t &fileOff) const {
+  const auto *b = static_cast<const uint8_t *>(ptr);
+  for (const auto &sh : shards_) {
+    if (b >= sh.base && b < sh.base + sh.size) {
+      fd = sh.fd;
+      fileOff = std::size_t(b - sh.base);
+      return true;
+    }
+  }
+  return false;
+}
+
 uint64_t Checkpoint::tensor_size(const std::string &name) const {
   if (auto sit = scatter_.find(name); sit != scatter_.end()) {
     uint64_t tot = 0;

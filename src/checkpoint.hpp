@@ -91,6 +91,10 @@ public:
   }
   uint64_t tensor_size(const std::string &name) const;
   const std::vector<Bytes> *scatter(const std::string &name) const;
+  // Locate a pointer inside an mmapped EXL3 shard: returns the shard fd and
+  // file offset so callers can pread() the bytes instead of faulting them in
+  // through the mmap (minor-fault page-in is ~2.4x slower than pread here).
+  bool shard_locate(const void *ptr, int &fd, std::size_t &fileOff) const;
   bool embed_exl3(uint32_t token, float *dst) const;
   void release_exl3_page_cache() const;
   void decode_exl3_head_shortlist(const std::vector<uint32_t> &ids, std::vector<uint8_t> &outSq4,

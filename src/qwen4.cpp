@@ -135,6 +135,7 @@ std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
 } // namespace
 
 void Model::qwen4_init(const std::filesystem::path &spv) {
+  auto tInit = std::chrono::steady_clock::now();
   const auto &c = ck_.config();
   if (c.hidden != 2048 || c.hcCount != 4 || c.hcLowrank != 256 || c.headDim != 256 ||
       c.linKeyDim != 128 || c.linValueDim != 128 || c.experts != 256 || c.topK + 1 > A8Slots)
@@ -443,18 +444,23 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
     embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
   }
+  auto tReset = std::chrono::steady_clock::now();
   qwen4_reset();
+  double resetSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tReset).count();
+  double initSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tInit).count();
 
   if (opt_.verbose)
     std::fprintf(stderr,
-                 "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
+                 "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)"
+                 " [init %.1f s, reset %.2f s]\n",
                  c.layers, gdnLayers, attnLayers, mtpEnabled_ ? " + MTP" : "",
                  gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
                  (kv_.size + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
-                 kv_.sparse ? ", sparse paged" : "");
+                 kv_.sparse ? ", sparse paged" : "", initSec, resetSec);
 }
 
 void Model::qwen4_upload_weights() {
+  auto tUploadStart = std::chrono::steady_clock::now();
   std::vector<std::string> names;
   std::map<std::string, uint64_t> sizes;
   const auto &m = ck_;
@@ -588,7 +594,12 @@ void Model::qwen4_upload_weights() {
       } else if (hw.codec == sq::Codec::EXL3) {
         std::vector<uint8_t> packedCore;
         std::vector<uint16_t> packedScale;
+        auto tShort = std::chrono::steady_clock::now();
         m.decode_exl3_head_shortlist(mtpVocabIds_, packedCore, packedScale);
+        if (opt_.verbose)
+          std::fprintf(stderr, "qwen4 upload: mtp shortlist decode (%zu ids) in %.2f s\n",
+                       mtpVocabIds_.size(),
+                       std::chrono::duration<double>(std::chrono::steady_clock::now() - tShort).count());
         mtpHeadCore_ = gpu_.alloc(packedCore.size(), "mtp head core");
         mtpHeadScale_ = gpu_.alloc(packedScale.size() * 2, "mtp head scale");
         gpu_.upload(mtpHeadCore_, 0, packedCore.data(), packedCore.size());
@@ -615,22 +626,69 @@ void Model::qwen4_upload_weights() {
     weights_[n] = {a, used[a], sizes[n]};
     used[a] += sz;
   }
-  for (std::size_t a = 0; a < used.size(); ++a)
+  auto tAlloc = std::chrono::steady_clock::now();
+  uint64_t arenaBytes = 0;
+  for (std::size_t a = 0; a < used.size(); ++a) {
     arenas_.push_back(gpu_.alloc(used[a], "weight arena"));
+    arenaBytes += used[a];
+  }
+  if (opt_.verbose)
+    std::fprintf(stderr, "qwen4 upload: %zu arenas (%.2f GiB) allocated in %.2f s\n",
+                 arenas_.size(), arenaBytes / 1073741824.0,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tAlloc).count());
+
+  auto tCopy = std::chrono::steady_clock::now();
+  uint64_t copiedBytes = 0;
+  // Source mmapped EXL3 shard bytes via pread(): minor-fault page-in through
+  // the mmap benchmarks ~2.4x slower than pread on this machine (~200 vs ~680
+  // MB/s), and this loop faults in the bulk of the 13.7 GiB checkpoint.
   for (auto &n : names) {
     const Placed &pl = weights_[n];
     if (const auto *sc = m.scatter(n)) {
       uint64_t cur = pl.off;
       for (const auto &chunk : *sc) {
-        gpu_.upload(arenas_[pl.arena], cur, chunk.data, chunk.size);
+        int fd;
+        std::size_t foff;
+        if (m.shard_locate(chunk.data, fd, foff))
+          gpu_.upload_stage_fd(fd, foff, arenas_[pl.arena], cur, chunk.size);
+        else
+          gpu_.upload_stage(arenas_[pl.arena], cur, chunk.data, chunk.size);
         cur += chunk.size;
+        copiedBytes += chunk.size;
       }
     } else {
       auto b = m.tensor(n);
-      gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
+      int fd;
+      std::size_t foff;
+      if (m.shard_locate(b.data, fd, foff))
+        gpu_.upload_stage_fd(fd, foff, arenas_[pl.arena], pl.off, b.size);
+      else
+        gpu_.upload_stage(arenas_[pl.arena], pl.off, b.data, b.size);
+      copiedBytes += b.size;
     }
   }
+  gpu_.upload_flush(); // one submit per staging fill; all arena writes land before any dispatch
+  double copySec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tCopy).count();
+  uint64_t stageCpuNs = 0, stageGpuNs = 0, stageDirectNs = 0;
+  uint32_t stageFlushes = 0;
+  gpu_.upload_stats(stageCpuNs, stageGpuNs, stageDirectNs, stageFlushes);
+  if (opt_.verbose)
+    std::fprintf(stderr,
+                 "qwen4 upload: staged copy split: memcpy %.2f s, gpu %.2f s, "
+                 "direct %.2f s (%u flushes)\n",
+                 stageCpuNs / 1e9, stageGpuNs / 1e9, stageDirectNs / 1e9, stageFlushes);
+  if (opt_.verbose)
+    std::fprintf(stderr, "qwen4 upload: %zu tensors (%.2f GiB) uploaded in %.2f s (%.2f GiB/s)\n",
+                 names.size(), copiedBytes / 1073741824.0, copySec,
+                 copiedBytes / 1073741824.0 / std::max(copySec, 1e-9));
+
+  auto tFadvise = std::chrono::steady_clock::now();
   ck_.release_exl3_page_cache();
+  if (opt_.verbose)
+    std::fprintf(stderr,
+                 "qwen4 upload: done in %.2f s total (page-cache release %.2f s)\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tUploadStart).count(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tFadvise).count());
 }
 
 void Model::qwen4_alloc_batch() {

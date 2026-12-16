@@ -68,6 +68,8 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.86 GiB` resident with 65K 
 
 *`3.17bpw_h4_ng8` (`3 bpw` experts, `4 bpw` head, `~16.97 GiB` resident with MTP) is also supported out of the box (`948–996 tok/s` prefill @ 4K–8K, `23.8–24.0 tok/s` 1-tok decode, **43.5 tok/s** MTP `K=3` @ 4K with `3.10 tok/rnd` / `75.7%` accept / `3.22` `avg_toks`, `100%` `argmax=OK` verify).*
 
+**Server startup (cold, NVMe):** `3.17bpw_h4_ng8` reaches serving in ~`42 s`, `SHI4` in ~`41 s`. The weight upload is batched (one submit per `64 MiB` staging fill) and sourced via `pread()` rather than mmap page faults; per-phase load timings are logged to `server.log`.
+
 ### EXL3 Vulkan kernel highlights
 
 - **Direct safetensors loader (`src/exl3_loader.cpp`):** Reads `model.safetensors.index.json` + `.safetensors` shards directly via `mmap`, auto-discovers standalone `mtp*.safetensors` shards (`mtp4.safetensors` / `mtp3.safetensors`) even when not listed in `model.safetensors.index.json`, decodes dense/attention/HC weights in parallel across 16 CPU threads, runs 16-thread CPU `embed_exl3` during prefill, and calls `posix_fadvise(POSIX_FADV_DONTNEED)` after Vulkan upload (preserving `embed_tokens`) so the 20 GB load does not evict the SSD engram from OS page cache.
