@@ -78,7 +78,8 @@ int serve_stdio(Model &m) {
   std::optional<uint32_t> pendingTok;
   reply({{"ready", true}, {"vocab", m.config().vocab}, {"capacity", m.capacity()},
          {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()}, {"vision", m.vision_enabled()},
-         {"kv_row_bytes", m.kv_row_bytes()}, {"caps", {{"force_token", true}}}});
+         {"kv_row_bytes", m.kv_row_bytes()}, {"kv_pos_bytes", m.kv_bytes_per_position()},
+         {"caps", {{"force_token", true}}}});
   while (std::getline(std::cin, line)) {
     if (line.empty())
       continue;
@@ -110,6 +111,9 @@ int serve_stdio(Model &m) {
       } else if (op == "free_snapshot") {
         m.free_snapshot(r.value("slot", 0u));
         reply({{"ok", true}});
+      } else if (op == "trim_kv") {
+        uint32_t left = m.trim_kv(r.value("keep", 0u));
+        reply({{"ok", true}, {"committed", left}, {"allocated_bytes", m.gpu_allocated()}});
       } else if (op == "mem_info") {
         const auto &gi = m.gpu_info();
         reply({{"allocated_bytes", m.gpu_allocated()},
