@@ -48,7 +48,7 @@ Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can c
 
 ### 1. Prerequisites and build
 
-You need a Linux system with Mesa RADV (`libvulkan`), a C++20 compiler (`g++`), `glslc` (from `shaderc`), and Python 3 (with [`uv`](https://docs.astral.sh/uv/) or `pip`).
+You need a Linux system with Mesa RADV (`libvulkan`), a C++20 compiler (`g++`), `glslc` (from `shaderc`), and Python 3.10+ with [`uv`](https://docs.astral.sh/uv/).
 
 - **Memory:** ~32 GiB+ system RAM / UMA aperture is recommended for Qwen4 or Qwen3.6 (`~22–23 GiB` resident, plus `21.76 GB` fast NVMe SSD space for Qwen4's engram table). Systems with 24 GiB RAM can run [`chrisjaustin/Inkling-2-Mini-SHI4-GGUF`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF) (`~17 GiB`).
 
@@ -57,8 +57,7 @@ git clone https://github.com/busterwood/shifter-780m.git
 cd shifter-780m
 
 make -j$(nproc)                                   # builds build/engine + SPIR-V shaders
-uv venv .venv && uv pip install --python .venv/bin/python \
-  numpy tokenizers jinja2 pillow huggingface_hub
+uv sync
 ```
 
 ### 2. Download a model from Hugging Face
