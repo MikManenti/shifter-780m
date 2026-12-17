@@ -1,3 +1,74 @@
+# shifter-780m — MikManenti fork: GGUF quants (24 GB Radeon 780M)
+
+> [!IMPORTANT]
+> This is a fork of [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m). Everything below the line
+> **"Original README"** is the upstream README, unchanged. This section describes what the fork adds.
+
+The fork runs **standard llama.cpp GGUF quants** of Qwen4-35B-A3B (tested with Unsloth `UD-IQ2_S`) on shifter's
+Vulkan engine, so a 24 GB machine can serve the model with long contexts and tool calls without converting weights.
+It is the engine of an always-on agent backend on a Ryzen 7 H255 (Radeon 780M, 24 GB LPDDR5X-6400, Fedora,
+Mesa RADV 26.2). The fork's earlier optimizations were merged upstream as #10, #12, #13, #19, #20, #22, #23 and #26.
+
+## Branches
+
+| Branch | Content |
+|---|---|
+| `master` | upstream `master` + this README section |
+| `gguf-780m` | upstream `master` + GGUF support + memory guard + bit-identical kernel optimizations (this is what runs here) |
+
+## What is in `gguf-780m`
+
+| Change | Notes |
+|---|---|
+| **GGUF checkpoints.** Pass a llama.cpp GGUF (first shard) as `--model`: routed experts, output head and MTP (nextn) block stay in their ggml quantization, dense weights are dequantized to INT8 (SQ4/SQ5 with `ENGINE_DENSE_SQ`). The second Unsloth shard can be the `--engram`. | 18 ggml types (Q4_0…Q8_0, Q2_K…Q6_K, IQ2_XXS…IQ4_XS, IQ4_NL, MXFP4) through one decoder shared by three kernels: `gemv_iq` (decode), `gemm_iq` (MTP verify, int8 `dotPacked4x8`), `gemm_iqh` (prefill, FP16 WMMA). Checked bit-exact against ggml's reference dequantization (`bench/test_gemv_iq.cpp`, `bench/test_ggml_kernels.cpp`). |
+| **KV memory guard** (`serve.py --kv-budget N`) | The KV lives in pinned GTT memory, so running out of RAM kills the engine instead of swapping. Before the KV grows the server checks `MemAvailable` and drops parked conversations, then pinned prefixes; unused KV pages are given back after a shorter conversation (`trim_kv`). |
+| `--temperature / --top-p / --top-k`, `--max-tokens` | Server defaults for clients that send none. |
+| `/chat/completions`, `/completions`, `/models` without `/v1` | For clients that call the base URL the way llama-server allows. |
+| Seven kernel optimizations (`gemv_i8_b`, `gemm_iq`, GDN recurrence split, PLE prefetch) | All bit-identical (same logits); MTP decode +13–15% on this machine. |
+
+## Results on this machine
+
+Qwen4-35B-A3B **Unsloth UD-IQ2_S** (`Qwen4-35B-A3B-UD-IQ2_S-0000{1,2}-of-00002.gguf`), same GGUF files for every engine,
+24 GB LPDDR5X-6400, RADV:
+
+| | shifter `gguf-780m` | llama.cpp b13171 ROCm (Unsloth build) | llama.cpp master Vulkan |
+|---|---:|---:|---:|
+| Perplexity (Italian, decode path) | 13.86 | 13.86 | — |
+| Prefill 2.5K / 9.7K / 19K / 38K tokens (tok/s) | **605 / 656 / 653 / 630** | 282 / 288 / 283 / 256 | 198 / 224 / 212 / 191 |
+| Decode, three Italian answers (tok/s, MTP `--spec-k 1`) | **25.2 / 24.4 / 22.0** | 19–23 | 16–18 |
+| Tool-call suite | 12/12 | 12/12 | 10/12 |
+| Resident memory, 128K context | 16.6 GiB | — | — |
+| Server start (warm page cache) | 30 s | 33 s | 178 s |
+
+Long synthetic prompts (28K and 61K tokens) answer correctly in 46 s and 102 s. Same-machine numbers, Dec 17 2026.
+
+## Running the tested configuration
+
+```sh
+make -j$(nproc)
+export ENGINE_DENSE_SQ=4 ENGINE_KV_Q8=1
+export ENGINE_MTP_VOCAB_FILE=$PWD/vocab/qwen4_mtp_it.txt     # Italian; omit for English/code
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json   # force RADV (+18-26% prefill vs AMDVLK)
+.venv/bin/python serve.py \
+  --model  models/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf \
+  --engram models/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf \
+  --mmproj models/mmproj-F16.gguf \
+  --capacity 131072 --spec-k 1 --mtp-vocab 32768 --no-thinking \
+  --session-slots 2 --session-max-tokens 65536 --kv-budget 131072 \
+  --worker-stall-timeout 60 --temperature 0.2 --top-k 40 --top-p 0.8 --max-tokens 8192
+```
+
+## Limits
+
+- Tested only with Qwen4-35B-A3B GGUF quants (UD-IQ2_S in daily use; UD-IQ2_XS and UD-Q2_K_XL checked for perplexity)
+  and only on the Radeon 780M (RDNA3). The RDNA2 fallback path upstream added is untested with GGUF weights.
+- The prefill gap to upstream's ~1,000 tok/s figures comes from memory bandwidth (about 50 GB/s here vs ~80 GB/s),
+  not from the GGUF kernels: MoE prefill runs close to the WMMA ceiling.
+
+---
+
+# Original README
+
 # shifter-780m
 
 A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built for **Linux on AMD Zen 4 APUs (Radeon 780M / `gfx1103`, Mesa RADV)** — with automatic non-WMMA Wave32 fallback support for **RDNA2 APUs (Radeon 680M / `gfx1033`)** — zero ROCm, HIP, or CUDA dependencies to build or run.
