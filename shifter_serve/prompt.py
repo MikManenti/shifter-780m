@@ -115,8 +115,31 @@ def normalize_messages(messages):
     return out
 
 
+# GGUF tokenizer.ggml.pre -> (split regex, trim_offsets, ignore_merges) for the
+# metadata fallback when neither resources.text.tokenizer.json nor a sidecar
+# tokenizer.json is present. Bare ByteLevel() uses the GPT-2 regex (\p{N}+),
+# which merges 4-digit numbers as 2+2 instead of Inkling's 3+1 (\p{N}{1,3}) or
+# Qwen's 1-digit (\p{N}) splits (issue #37).
+_GGUF_PRE_TOKENIZERS = {
+    "inkling2": (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        True,
+        True,
+    ),
+    "qwen2": (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
+        r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        False,
+        True,
+    ),
+}
+_GGUF_PRE_TOKENIZERS["qwen4"] = _GGUF_PRE_TOKENIZERS["qwen2"]
+
+
 def _load_tokenizer(g, model_path):
-    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+    from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers
     if "resources.text.tokenizer.json" in g.table:
         return sqref.tokenizer(g)
     sidecar = os.path.join(os.path.dirname(os.path.abspath(model_path)), "tokenizer.json")
@@ -136,8 +159,28 @@ def _load_tokenizer(g, model_path):
         else:
             vocab[tok] = idx
     pair_merges = [tuple(m.split(" ", 1)) for m in merges if " " in m]
-    tk = Tokenizer(models.BPE(vocab=vocab, merges=pair_merges))
-    tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    pre = g.meta.get("tokenizer.ggml.pre")
+    if isinstance(pre, bytes):
+        pre = pre.decode("utf-8", errors="ignore")
+    if not pre:
+        arch = g.meta.get("general.architecture") or ""
+        if isinstance(arch, bytes):
+            arch = arch.decode("utf-8", errors="ignore")
+        if arch == "inkling2_loop":
+            pre = "inkling2"
+        elif arch in ("qwen2", "qwen35", "qwen4"):
+            pre = "qwen2"
+    spec = _GGUF_PRE_TOKENIZERS.get(pre)
+    if spec is not None:
+        pattern, trim_offsets, ignore_merges = spec
+        tk = Tokenizer(models.BPE(vocab=vocab, merges=pair_merges, ignore_merges=ignore_merges))
+        tk.pre_tokenizer = pre_tokenizers.Sequence([
+            pre_tokenizers.Split(Regex(pattern), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=trim_offsets, use_regex=False),
+        ])
+    else:
+        tk = Tokenizer(models.BPE(vocab=vocab, merges=pair_merges))
+        tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tk.decoder = decoders.ByteLevel()
     if specials:
         tk.add_special_tokens(specials)
