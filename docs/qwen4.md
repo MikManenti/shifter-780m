@@ -78,6 +78,7 @@ Measured with `Qwen4-35B-A3B-SHI4-SQ6Head.gguf` (`~22.86 GiB` resident with 65K 
 **Opt-in memory & speed tuning (contributed by `@MikManenti`):**
 - `ENGINE_KV_Q8=1` (#19): Q8 KV cache (`272 B` vs `512 B` per head/pos, `-47%` KV memory; `2,750 MiB` vs `4,625 MiB` virtual at 200K capacity, `100%` `argmax=OK` verify).
 - `ENGINE_DENSE_SQ=4` (or `5`, #13): Quantizes dense projections + shared experts for decode, freeing `~3 GB` on EXL3 and lifting 4K 1-tok decode on `4.17bpw` from **25.0 → 29.5 tok/s** (`+20%`) and `T=4` verify from `61.1 → 54.4 ms` (prefill stays at **1,057 tok/s**).
+  - **Tool-calling caveat (#42):** on some checkpoints the SQ4 dense requantization shifts the sampled distribution enough to change tool-call behavior at temperature > 0 (e.g. a no-argument tool call skipped in favour of a direct answer on EXL3 `4.17bpw`), while greedy output and perplexity look unchanged. Tool-calling agents should test this flag on their checkpoint, or leave it off if calls are missed.
 - `ENGINE_MTP_VOCAB_FILE=<path>` (#26): Custom language-ranked MTP draft shortlist (see [`docs/mtp-vocab.md`](mtp-vocab.md) and `tools/build_mtp_vocab.py`).
 
 ### EXL3 Vulkan kernel highlights
