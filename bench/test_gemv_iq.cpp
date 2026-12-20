@@ -1,8 +1,8 @@
-// gemv_iq.comp against llama.cpp's reference dequantization (dequantize_row_iq2_s / iq3_xxs / iq3_s), on
-// real expert tensors of a GGUF file, plus decode-shaped timing (8 experts of one projection).
+// gemv_iq.comp against llama.cpp's reference dequantization (src/ggml_ref.hpp, every type the GGUF expert
+// kernels decode), on real expert tensors of a GGUF file, plus decode-shaped timing (8 experts of one projection).
 //   build/test_gemv_iq MODEL-00001-of-0000N.gguf [tensor ...]
 #include "../src/vk.hpp"
-#include "iq_ref_tables.h"
+#include "../src/ggml_ref.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -19,71 +19,7 @@
 #include <vector>
 
 struct GemvIqPush { uint64_t w, a8, out, sel; uint32_t K, rowsPerExpert, rowBytes, a8Stride, outStride, outOff; };
-struct T { uint32_t type; std::vector<uint64_t> dims; const uint8_t *data; };
-
-static float h2f(uint16_t h) {
-  uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023, u;
-  if (e == 0) { float f = std::ldexp(float(m), -24); return s ? -f : f; }
-  if (e == 31) u = (s << 31) | 0x7F800000u | (m << 13);
-  else u = (s << 31) | ((e + 112) << 23) | (m << 13);
-  float f; std::memcpy(&f, &u, 4); return f;
-}
-static uint32_t blk_bytes(uint32_t t) { return t == 22 ? 82 : t == 18 ? 98 : t == 21 ? 110 : 0; }
-static uint32_t kern(uint32_t t) { return t; } // kernels are specialized on the ggml type id
-
-// Reference dequantization of one row of K weights (ggml-quants.c).
-static void dequant(uint32_t type, const uint8_t *x, float *y, uint32_t K) {
-  for (uint32_t b = 0; b < K / 256; ++b, x += blk_bytes(type)) {
-    uint16_t dh; std::memcpy(&dh, x, 2);
-    const float d = h2f(dh);
-    if (type == 22) {
-      const uint8_t *qs = x + 2, *qh = x + 66, *sc = x + 74, *signs = qs + 32;
-      for (int ib = 0; ib < 8; ++ib) {
-        float db[2] = {d * (0.5f + (sc[ib] & 15)) * 0.25f, d * (0.5f + (sc[ib] >> 4)) * 0.25f};
-        for (int l = 0; l < 4; ++l) {
-          const uint8_t *g = (const uint8_t *)(iq2s_grid + (qs[l] | ((qh[ib] << (8 - 2 * l)) & 0x300)));
-          for (int j = 0; j < 8; ++j) *y++ = db[l / 2] * g[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
-        }
-        qs += 4; signs += 4;
-      }
-    } else if (type == 18) {
-      const uint8_t *qs = x + 2, *ss = x + 66;
-      for (int ib = 0; ib < 8; ++ib) {
-        uint32_t aux; std::memcpy(&aux, ss + 4 * ib, 4);
-        const float db = d * (0.5f + (aux >> 28)) * 0.5f;
-        for (int l = 0; l < 4; ++l) {
-          const uint8_t s = ksigns_iq2xs[(aux >> 7 * l) & 127];
-          const uint8_t *g1 = (const uint8_t *)(iq3xxs_grid + qs[2 * l]), *g2 = (const uint8_t *)(iq3xxs_grid + qs[2 * l + 1]);
-          for (int j = 0; j < 4; ++j) {
-            y[j] = db * g1[j] * (s & kmask_iq2xs[j] ? -1.f : 1.f);
-            y[j + 4] = db * g2[j] * (s & kmask_iq2xs[j + 4] ? -1.f : 1.f);
-          }
-          y += 8;
-        }
-        qs += 8;
-      }
-    } else {
-      const uint8_t *qs = x + 2, *qh = x + 66, *signs = x + 74, *sc = x + 106;
-      for (int ib = 0; ib < 8; ib += 2) {
-        const float db1 = d * (1 + 2 * (sc[ib / 2] & 15)), db2 = d * (1 + 2 * (sc[ib / 2] >> 4));
-        for (int half = 0; half < 2; ++half) {
-          const float db = half ? db2 : db1;
-          for (int l = 0; l < 4; ++l) {
-            const uint8_t *g1 = (const uint8_t *)(iq3s_grid + (qs[2 * l] | ((qh[half] << (8 - 2 * l)) & 256)));
-            const uint8_t *g2 = (const uint8_t *)(iq3s_grid + (qs[2 * l + 1] | ((qh[half] << (7 - 2 * l)) & 256)));
-            for (int j = 0; j < 4; ++j) {
-              y[j] = db * g1[j] * (signs[l] & kmask_iq2xs[j] ? -1.f : 1.f);
-              y[j + 4] = db * g2[j] * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f);
-            }
-            y += 8;
-          }
-          qs += 8; signs += 4;
-        }
-        qh += 2;
-      }
-    }
-  }
-}
+struct T { uint32_t type = 0; std::vector<uint64_t> dims; const uint8_t *data = nullptr; };
 
 static std::map<std::string, T> read_gguf(const std::string &first) {
   std::map<std::string, T> out;
@@ -125,7 +61,11 @@ static std::map<std::string, T> read_gguf(const std::string &first) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 2) { std::fprintf(stderr, "usage: test_gemv_iq MODEL.gguf [tensor ...]\n"); return 2; }
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: test_gemv_iq MODEL.gguf [tensor ...]\n"
+                         "  3-D expert tensors of any type the GGUF expert kernels decode (default: a few expert tensors)\n");
+    return 2;
+  }
   auto ts = read_gguf(argv[1]);
   std::vector<std::string> names;
   for (int i = 2; i < argc; ++i) names.push_back(argv[i]);
@@ -135,19 +75,29 @@ int main(int argc, char **argv) {
   std::vector<vk::Pipeline> pipes;
   std::map<std::string, size_t> pidx;
   const uint32_t REP = std::getenv("IQ_REP") ? uint32_t(std::atoi(std::getenv("IQ_REP"))) : 1u;
-  for (uint32_t t : {22u, 18u, 21u})
-    for (uint32_t lanes : {16u, 32u}) {
-      pidx[std::to_string(t) + "_" + std::to_string(lanes)] = pipes.size();
-      pipes.push_back(gpu.pipeline(std::getenv("IQ_SPV") ? std::getenv("IQ_SPV") : "build/spv/gemv_iq.spv", sizeof(GemvIqPush), {lanes, t, REP}));
-    }
-  int fails = 0;
+  pipes.reserve(64);
+  auto pipe = [&](uint32_t t, uint32_t lanes) -> const vk::Pipeline & { // kernels are specialized on the ggml type id
+    const std::string key = std::to_string(t) + "_" + std::to_string(lanes);
+    auto f = pidx.find(key);
+    if (f != pidx.end()) return pipes[f->second];
+    pidx[key] = pipes.size();
+    pipes.push_back(gpu.pipeline(std::getenv("IQ_SPV") ? std::getenv("IQ_SPV") : "build/spv/gemv_iq.spv", sizeof(GemvIqPush), {lanes, t, REP}));
+    return pipes.back();
+  };
+  int fails = 0, skipped = 0;
   std::mt19937 rng(7);
   for (auto &nm : names) {
     auto it = ts.find(nm);
     if (it == ts.end()) { std::printf("%s: missing\n", nm.c_str()); ++fails; continue; }
     const T &t = it->second;
+    const ggml_ref::Info in = ggml_ref::info(t.type);
+    if (!in.gpu || t.dims.size() < 3 || t.dims[0] % in.qk) {
+      std::printf("%-30s type %2u (%s): skipped (not a 3-D expert tensor of a GPU-decoded type)\n", nm.c_str(), t.type, in.name);
+      ++skipped;
+      continue;
+    }
     const uint32_t K = uint32_t(t.dims[0]), N = uint32_t(t.dims[1]), E = uint32_t(t.dims[2]);
-    const uint32_t rb = K / 256 * blk_bytes(t.type);
+    const uint32_t rb = uint32_t(ggml_ref::row_bytes(t.type, K));
     const uint64_t bytes = uint64_t(rb) * N * E;
     vk::Buffer W = gpu.alloc(bytes, "w");
     gpu.upload(W, 0, t.data, bytes);
@@ -171,7 +121,7 @@ int main(int argc, char **argv) {
     gpu.upload(A, 0, rec.data(), REC);
     gpu.upload(S, 0, sel.data(), 4 * NS);
     const uint32_t lanes = std::getenv("IQ_LANES") ? uint32_t(std::atoi(std::getenv("IQ_LANES"))) : K == 512 ? 16 : 32, perWg = 4 * (32 / lanes) * REP;
-    const vk::Pipeline &pp = pipes[pidx[std::to_string(kern(t.type)) + "_" + std::to_string(lanes)]];
+    const vk::Pipeline &pp = pipe(t.type, lanes);
     GemvIqPush p{W.address, A.address, O.address, S.address, K, N, rb, 0, N, 0};
     auto run = [&](int reps) {
       gpu.begin(); gpu.write_ts(0);
@@ -190,7 +140,7 @@ int main(int argc, char **argv) {
     double maxRel = 0, maxAbs = 0, ref2 = 0;
     for (uint32_t s = 0; s < NS; ++s)
       for (uint32_t r = 0; r < N; ++r) {
-        dequant(t.type, t.data + (uint64_t(sel[s]) * N + r) * rb, row.data(), K);
+        ggml_ref::dequant_row(t.type, t.data + (uint64_t(sel[s]) * N + r) * rb, row.data(), K);
         double acc = 0;
         for (uint32_t k = 0; k < K; ++k) acc += double(row[k]) * codes[k] * bs[k / 32];
         double d = std::fabs(acc - got[size_t(s) * N + r]);
@@ -204,8 +154,10 @@ int main(int argc, char **argv) {
     double mb = double(NS) * N * rb / 1e6;
     bool ok = maxRel < 1e-3;
     fails += !ok;
-    std::printf("%-30s type %2u K %4u N %4u: max|diff| %.3e (%.1e of rms %.3f) %s | %u experts %.1f us, %.1f GB/s\n",
-                nm.c_str(), t.type, K, N, maxAbs, maxRel, rms, ok ? "OK" : "FAIL", NS, us, mb / us * 1e3);
+    std::printf("%-30s %-7s K %4u N %4u: max|diff| %.3e (%.1e of rms %.3f) %s | %u experts %.1f us, %.1f GB/s\n",
+                nm.c_str(), in.name, K, N, maxAbs, maxRel, rms, ok ? "OK" : "FAIL", NS, us, mb / us * 1e3);
   }
+  if (skipped) std::printf("%d tensor(s) skipped\n", skipped);
+  std::printf("%s\n", fails ? "FAILED" : "all OK");
   return fails ? 1 : 0;
 }
