@@ -51,6 +51,12 @@ QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 
 
+# Sampling defaults for requests that omit them (--temperature / --top-p / --top-k).
+DEFAULT_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+# Completion tokens when a request gives no max_tokens (--max-tokens); 0 = to the end of the context.
+DEFAULT_MAX_TOKENS = 0
+
+
 class Model:
     def __init__(self, args):
         g = None
@@ -135,8 +141,9 @@ class Model:
         self._compaction_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
-                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, mtp_file=args.mtp_file, eos=self.eos,
                              session_slots=args.session_slots, session_max_tokens=args.session_max_tokens,
+                             kv_budget=getattr(args, "kv_budget", 0),
                              stall_timeout=args.worker_stall_timeout,
                              preempt=getattr(args, "preempt", False),
                              preempt_chunk=getattr(args, "preempt_chunk", FEED_CHUNK))
@@ -618,7 +625,9 @@ class Model:
                         self._drop_stale_bg_candidate("worker generation changed")
                         continue
                     if e.live_owner == "active" and e.fg_saved_tokens != e.tokens and len(e.tokens) > 0:
-                        e.call(op="snapshot", slot=FG_SAVE_SLOT, kv=True)
+                        if not e.call(op="snapshot", slot=FG_SAVE_SLOT, kv=True).get("ok"):
+                            self._drop_stale_bg_candidate("out of GPU memory")
+                            break
                         e.fg_saved_tokens = list(e.tokens)
 
                     toks = cand["tokens"]
@@ -689,8 +698,10 @@ class Model:
                             f"bg_compact: promoted candidate@{len(toks)} "
                             f"(turns={len(cand['target_turn_hashes'])}, bg_fed={cand['bg_tokens_fed']})\n"
                         )
+                    elif not e.call(op="snapshot", slot=CAND_SLOT, kv=True).get("ok"):
+                        e.ensure_active_live()
+                        self._drop_stale_bg_candidate("out of GPU memory")
                     else:
-                        e.call(op="snapshot", slot=CAND_SLOT, kv=True)
                         sys.stderr.write(
                             f"bg_compact: paused candidate@{cand['pos']}/{len(toks)} "
                             f"(fg_wait={fg_wait}, rev={cur_rev}/{cand['revision']})\n"
@@ -718,15 +729,15 @@ class Model:
             v = body.get(key)
             return default if v is None else cast(v)
 
-        top_k = num("top_k", 20, int)
+        top_k = num("top_k", DEFAULT_SAMPLING["top_k"], int)
         if top_k < 0:
             raise ValueError("top_k must be >= 0")
         rep = num("repetition_penalty", 1.0)
         if not (rep > 0.0):
             raise ValueError("repetition_penalty must be > 0")
         s = {
-            "temperature": num("temperature", 0.6),
-            "top_p": num("top_p", 0.95),
+            "temperature": num("temperature", DEFAULT_SAMPLING["temperature"]),
+            "top_p": num("top_p", DEFAULT_SAMPLING["top_p"]),
             "top_k": top_k,
             "min_p": num("min_p", 0.0),
             "presence_penalty": num("presence_penalty", 0.0),
@@ -825,7 +836,7 @@ class Model:
             skip_special_tokens = not (self.is_inkling or self.is_qwen4)
         # Without a limit in the request the reply may run to the end of the context, as with the OpenAI API
         # and llama-server: a fixed default cut long reasoning short, and agents then got no answer at all.
-        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.engine.capacity)
+        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_MAX_TOKENS or self.engine.capacity)
         stops = body.get("stop") or []
         if isinstance(stops, str):
             stops = [stops]
