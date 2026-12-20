@@ -12,18 +12,18 @@ const uint QK = (TYPE == 2u || TYPE == 3u || TYPE == 6u || TYPE == 7u || TYPE ==
 const uint BLK = TYPE == 2u ? 18u : TYPE == 3u ? 20u : TYPE == 6u ? 22u : TYPE == 7u ? 24u : TYPE == 8u ? 34u :
                  TYPE == 10u ? 84u : TYPE == 11u ? 110u : TYPE == 12u ? 144u : TYPE == 13u ? 176u : TYPE == 14u ? 210u :
                  TYPE == 16u ? 66u : TYPE == 17u ? 74u : TYPE == 18u ? 98u : TYPE == 20u ? 18u : TYPE == 21u ? 110u :
-                 TYPE == 22u ? 82u : TYPE == 23u ? 136u : TYPE == 39u ? 17u : 0u;
+                 TYPE == 22u ? 82u : TYPE == 23u ? 136u : TYPE == 39u ? 17u : TYPE == 19u ? 50u : TYPE == 29u ? 56u : 0u;
 const uint SPB = QK / 32u; // 32-weight sub-blocks per block
 const bool HAS_OFF = TYPE == 2u || TYPE == 3u || TYPE == 6u || TYPE == 7u || TYPE == 10u || TYPE == 11u ||
                      TYPE == 12u || TYPE == 13u || TYPE == 14u;
-const uint GRID_N = TYPE == 16u ? 512u : TYPE == 17u ? 1024u : TYPE == 22u ? 2048u : TYPE == 18u ? 256u :
+const uint GRID_N = TYPE == 16u ? 512u : TYPE == 17u ? 1024u : (TYPE == 22u || TYPE == 19u || TYPE == 29u) ? 2048u : TYPE == 18u ? 256u :
                     TYPE == 21u ? 512u : (TYPE == 20u || TYPE == 23u || TYPE == 39u) ? 4u : 1u;
 shared uint grid[GRID_N];
 
 void grid_load(uint tid, uint nthr) {
   for (uint i = tid; i < GRID_N; i += nthr)
     grid[i] = TYPE == 16u ? IQ2XXS_GRID[i] : TYPE == 17u ? IQ2XS_GRID[i] : TYPE == 22u ? IQ2S_GRID[i] :
-              TYPE == 18u ? IQ3XXS_GRID[i] : TYPE == 21u ? IQ3S_GRID[i] : TYPE == 39u ? KVALUES_FP4[i] :
+              TYPE == 18u ? IQ3XXS_GRID[i] : TYPE == 21u ? IQ3S_GRID[i] : (TYPE == 19u || TYPE == 29u) ? IQ1S_GRID[i] : TYPE == 39u ? KVALUES_FP4[i] :
               (TYPE == 20u || TYPE == 23u) ? KVALUES_IQ4NL[i] : 0u;
 }
 
@@ -50,6 +50,13 @@ uint lut4(uint n) {
 }
 // Bits 0..3 of x -> bit 0 of bytes 0..3.
 uint spread4(uint x) { return (x & 1u) | ((x & 2u) << 7) | ((x & 4u) << 14) | ((x & 8u) << 21); }
+// IQ1 grid values v = g + 1 (0..2, one per byte) -> INT8 codes 8*g + 8*delta = 8*v + c, c = -7 (delta +1/8) or -9
+// (delta -1/8). With the scale dl/8 the weight dl * (g + delta) is exact, so IQ1 stays a symmetric type.
+// k = c + 16 (9 or 7) keeps 8*v + k in 7..25, then 16 is taken from every byte without borrows between bytes.
+uint iq1_codes(uint v4, uint k) {
+  uint w = v4 * 8u + k * 0x01010101u;
+  return ((w | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+}
 void scale_min_k4(uint j, uint64_t q, out uint d, out uint m) {
   if (j < 4u) {
     d = ld8(q + j) & 63u;
@@ -205,6 +212,29 @@ void dec32(uint64_t base, uint j, out uint wq[8], out float a0, out float a1, ou
       wq[2u * l + 1u] = apply_sign(grid[i2], sb >> 4);
     }
     a0 = a1 = ldh(base) * float(2u * sc + 1u);
+  } else if (TYPE == 19u) { // IQ1_S: d, qs[32], qh[8] (uint16: 3x3 grid index bits, 3-bit scale, delta sign)
+    uint qh = ld16(base + 34u + 2u * j);
+    uint c = (qh & 0x8000u) != 0u ? 7u : 9u;
+    [[unroll]] for (uint l = 0; l < 4u; ++l) {
+      uint g = grid[ld8(base + 2u + 4u * j + l) | (((qh >> (3u * l)) & 7u) << 8)];
+      wq[2u * l] = iq1_codes(g & 0x0F0F0F0Fu, c);
+      wq[2u * l + 1u] = iq1_codes((g >> 4) & 0x0F0F0F0Fu, c);
+    }
+    a0 = a1 = ldh(base) * float(2u * ((qh >> 12) & 7u) + 1u) * 0.125;
+  } else if (TYPE == 29u) { // IQ1_M: qs[32], qh[16], scales[8] (fp16 block scale in the top nibbles)
+    uint s0 = ld16(base + 48u), s1 = ld16(base + 50u), s2 = ld16(base + 52u), s3 = ld16(base + 54u);
+    float d = unpackHalf2x16((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u)).x;
+    uint s = ld16(base + 48u + 2u * (j >> 1)) >> (6u * (j & 1u));
+    uint qh = ld8(base + 32u + 2u * j) | (ld8(base + 33u + 2u * j) << 8);
+    [[unroll]] for (uint l = 0; l < 4u; ++l) {
+      uint h = (qh >> (4u * l)) & 15u; // l even: low nibble of its qh byte, l odd: high nibble
+      uint g = grid[ld8(base + 4u * j + l) | ((h & 7u) << 8)];
+      uint c = (h & 8u) != 0u ? 7u : 9u;
+      wq[2u * l] = iq1_codes(g & 0x0F0F0F0Fu, c);
+      wq[2u * l + 1u] = iq1_codes((g >> 4) & 0x0F0F0F0Fu, c);
+    }
+    a0 = d * float(2u * (s & 7u) + 1u) * 0.125;
+    a1 = d * float(2u * ((s >> 3) & 7u) + 1u) * 0.125;
   } else { // 23: IQ4_XS: d, scales_h (uint16), scales_l[4], qs[128]
     uint ls = ((ld8(base + 4u + (j >> 1)) >> (4u * (j & 1u))) & 15u) | (((ld16(base + 2u) >> (2u * j)) & 3u) << 4);
     a0 = a1 = ldh(base) * float(int(ls) - 32);

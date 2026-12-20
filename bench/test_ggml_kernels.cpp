@@ -47,11 +47,16 @@ static void random_block(uint32_t t, uint8_t *b, std::mt19937 &rng) {
   case Q3_K: put(108, sc(rng)); break;
   case Q6_K: put(208, sc(rng)); break;
   case MXFP4: b[0] = uint8_t(118 + by(rng) % 8); break;
+  case IQ1_M: { // fp16 block scale spread over the top nibbles of the four scale words
+    const uint16_t h = f2h(sc(rng));
+    for (int i = 0; i < 4; ++i) b[49 + 2 * i] = uint8_t((b[49 + 2 * i] & 15) | (((h >> (4 * i)) & 15) << 4));
+    break;
+  }
   default: put(0, sc(rng)); break;
   }
 }
 
-static const uint32_t kTypes[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 39};
+static const uint32_t kTypes[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39};
 
 int main(int argc, char **argv) {
   std::mt19937 rng(1234);

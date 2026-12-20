@@ -14,7 +14,7 @@ namespace ggml_ref {
 
 enum Type : uint32_t {
   F32 = 0, F16 = 1, Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13,
-  Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, BF16 = 30,
+  Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, BF16 = 30,
   MXFP4 = 39
 };
 
@@ -47,6 +47,8 @@ inline Info info(uint32_t t) {
   case IQ3_S: return {256, 110, "IQ3_S", true};
   case IQ2_S: return {256, 82, "IQ2_S", true};
   case IQ4_XS: return {256, 136, "IQ4_XS", true};
+  case IQ1_S: return {256, 50, "IQ1_S", true};
+  case IQ1_M: return {256, 56, "IQ1_M", true};
   case MXFP4: return {32, 17, "MXFP4", true};
   default: return {};
   }
@@ -268,6 +270,41 @@ inline void dequant_block(uint32_t t, const uint8_t *x, float *y) {
             y[j + 4] = dbs[half] * float((g2 >> (8 * j)) & 255) * sgn(signs[l], j + 4);
           }
         }
+    }
+    return;
+  }
+  case IQ1_S: { // d, qs[32], qh[8] (uint16)
+    const float d = h2f(x);
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint32_t qh = u16(x + 34 + 2 * ib);
+      const float dl = d * (2 * ((qh >> 12) & 7) + 1);
+      const float delta = qh & 0x8000 ? -0.125f : 0.125f;
+      for (int l = 0; l < 4; ++l) {
+        const uint64_t g = iq1s_grid[x[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7) << 8)];
+        for (int j = 0; j < 8; ++j) *y++ = dl * (float(int8_t((g >> (8 * j)) & 255)) + delta);
+      }
+    }
+    return;
+  }
+  case IQ1_M: { // qs[32], qh[16], scales[8] (uint16 x4: 3-bit sub-block scales + fp16 block scale in the top nibbles)
+    uint16_t sc[4];
+    for (int i = 0; i < 4; ++i) sc[i] = u16(x + 48 + 2 * i);
+    const uint16_t su = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+    uint8_t sb[2] = {uint8_t(su & 255), uint8_t(su >> 8)};
+    const float d = h2f(sb);
+    for (int ib = 0; ib < 8; ++ib) {
+      const float dl1 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 7) + 1);
+      const float dl2 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1);
+      const uint8_t *qs = x + 4 * ib, *qh = x + 32 + 2 * ib;
+      const uint32_t idx[4] = {uint32_t(qs[0] | ((qh[0] << 8) & 0x700)), uint32_t(qs[1] | ((qh[0] << 4) & 0x700)),
+                               uint32_t(qs[2] | ((qh[1] << 8) & 0x700)), uint32_t(qs[3] | ((qh[1] << 4) & 0x700))};
+      const float delta[4] = {qh[0] & 0x08 ? -0.125f : 0.125f, qh[0] & 0x80 ? -0.125f : 0.125f,
+                              qh[1] & 0x08 ? -0.125f : 0.125f, qh[1] & 0x80 ? -0.125f : 0.125f};
+      for (int l = 0; l < 4; ++l) {
+        const uint64_t g = iq1s_grid[idx[l]];
+        const float dl = l < 2 ? dl1 : dl2;
+        for (int j = 0; j < 8; ++j) *y++ = dl * (float(int8_t((g >> (8 * j)) & 255)) + delta[l]);
+      }
     }
     return;
   }

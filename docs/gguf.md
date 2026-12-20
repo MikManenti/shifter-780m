@@ -18,8 +18,8 @@ types, so the SHI4 checkpoint path does not change.
 
 ## Supported tensor types
 
-`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`,
-`IQ4_XS`, `IQ4_NL`, `MXFP4` for the expert/head kernels, plus `F16`, `BF16`, `F32` for dense tensors.
+`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`,
+`IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `MXFP4` for the expert/head kernels, plus `F16`, `BF16`, `F32` for dense tensors.
 One GLSL decoder (`src/shaders/ggml_dec.glsl`, tables in `iq_tables.glsl`) serves all three kernels.
 
 They are checked bit-exact against ggml's reference dequantization:
@@ -27,14 +27,12 @@ They are checked bit-exact against ggml's reference dequantization:
 ```sh
 make build/test_ggml_kernels build/test_gemv_iq
 ./build/test_ggml_kernels                       # every type, gemv_iq / gemm_iq / gemm_iqh vs the CPU reference
-./build/test_gemv_iq models/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf   # real tensors from a GGUF
+./build/test_gemv_iq models/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf [tensor ...]   # real expert tensors from a GGUF
 ./build/test_ggml_kernels --dump /tmp/ggml && python3 tools/check_ggml_ref.py /tmp/ggml   # CPU reference vs gguf-py
 ```
 
 ## Known gaps
 
-- **`IQ1_S` / `IQ1_M` have no GPU kernel yet**, so Unsloth's `UD-IQ1_S` / `UD-IQ1_M` do not load. Some GSQ-RCO `IQ3_XXS` recipes store `blk.1.ffn_{gate,up}_exps`
-  as `IQ1_M` and fail to load. A workaround is to rewrite only those tensors to `Q8_0` with gguf-py (about +450 MB).
 - **RDNA2 (680M) is untested** with GGUF weights; the kernels use the same Wave32 paths, but nobody has run them there.
 - **Only Qwen4-35B-A3B** GGUFs are wired up (the `qwen4exp` loader).
 
@@ -75,6 +73,10 @@ ENGINE_KV_Q8=1`, `--spec-k 1 --mtp-vocab 32768`, Ryzen 7 H 255, Dec 2026:
 | Tool-call suite (12 cases) | 12/12 | 12/12 | 10/12 |
 | Resident memory, 128K context | 16.6 GiB | — | — |
 | Server start (warm page cache) | 33 s | 33 s | 178 s |
+
+Unsloth `UD-IQ1_M` (16 expert tensors in `IQ1_M`, the rest `IQ2_XXS`/`IQ2_XS`/`IQ2_S`) on the same machine and flags:
+13.7 GiB resident, perplexity 15.97 (20 × 512, against 13.99 for `UD-IQ2_S`), prefill 625–680 tok/s, decode
+22.8 / 22.1 / 20.4 tok/s (77% accepted), tool-call suite 12/12.
 
 On a Radeon 780M with 32 GB DDR5-5600 (Swift GSQ-RCO `IQ3_XXS`, `blk.1` `IQ1_M` tensors rewritten to `Q8_0`) the
 same path measured 806 / 932 / 894 tok/s prefill at 2.7K / 21.6K / 43.2K and 35–40 tok/s MTP decode, against
