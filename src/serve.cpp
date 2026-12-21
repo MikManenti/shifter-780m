@@ -473,6 +473,7 @@ int serve_stdio(Model &m) {
             outToks.push_back(emit);
             outConsumed.push_back(true);
           } else {
+            m.ple_prefetch_after_commit(batch, keep, emit);
             m.verify_commit(batch, keep, tlogits[keep - 1], true);
             pendingTok = emit;
             done = true;
@@ -480,9 +481,10 @@ int serve_stdio(Model &m) {
           }
         }
         if (!done) {
-          m.verify_commit(batch, keep, tlogits[keep - 1], true);
           auto allowB = allowAt(stAfter[keep - 1]);
-          uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen, ptr(allowB));
+          uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen, ptr(allowB)); // before the commit (no rng use there)
+          m.ple_prefetch_after_commit(batch, keep, bonus);
+          m.verify_commit(batch, keep, tlogits[keep - 1], true);
           seen.insert(bonus);
           if (stop.count(bonus) && outToks.size() < maxNew) {
             outToks.push_back(bonus);

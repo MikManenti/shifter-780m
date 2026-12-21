@@ -213,6 +213,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
   for (uint32_t bt = 2; bt <= 5; ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
+    pipe_["gemv_i8_b" + std::to_string(bt) + "_s4"] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt, 4u});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
     if (hasCoop) {
@@ -272,13 +273,16 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
         throw sq::Error("GGUF experts: hidden and expert sizes must be multiples of 32, at most 2048");
       pipe_["q8b"] = mk("quant_q8b", sizeof(Q8bPush), {0u});
       pipe_["q8b_sw"] = mk("quant_q8b", sizeof(Q8bPush), {1u});
-      const uint32_t iqNt = std::getenv("ENGINE_IQ_NT") ? uint32_t(std::atoi(std::getenv("ENGINE_IQ_NT"))) : 8u;
+      // gemm_iq row groups per workgroup for the experts (grid table + barrier once per 16 rows: gate/up -8%)
+      iqRep_ = std::getenv("ENGINE_IQ_REP") ? uint32_t(std::atoi(std::getenv("ENGINE_IQ_REP"))) : 4u;
+      const uint32_t iqNt = std::getenv("ENGINE_IQ_NT") ? uint32_t(std::atoi(std::getenv("ENGINE_IQ_NT"))) : 4u;  // verify T<=MaxVerify: 4 records per decode (8 costs registers, -15% gate/up)
       for (uint32_t t : ggTypes) {
         const std::string ts = std::to_string(t);
         for (uint32_t lanes : {16u, 32u}) {
           // decode GEMV: 32 lanes per row (K = 2048) or 16 (K = 512); MTP verify: grouped GEMM, FP32 out
           pipe_["iq_" + ts + "_" + std::to_string(lanes)] = mk("gemv_iq", sizeof(GemvIqPush), {lanes, t, 4u});
-          pipe_["gemm_iq_" + ts + "_" + std::to_string(lanes)] = mk("gemm_iq", sizeof(GemmIqPush), {lanes, t, 0u, iqNt});
+          pipe_["gemm_iq_" + ts + "_" + std::to_string(lanes)] = mk("gemm_iq", sizeof(GemmIqPush), {lanes, t, 0u, iqNt, iqRep_});
+          pipe_["gemm_iq_" + ts + "_" + std::to_string(lanes) + "_r1"] = mk("gemm_iq", sizeof(GemmIqPush), {lanes, t, 0u, iqNt, 1u});
         }
         // prefill: FP16 WMMA grouped GEMM (gate/up; down with SwiGLU fused)
         pipe_["gemm_iqh_" + ts] = mk("gemm_iqh", sizeof(GemmIqhPush), {t, 0u});
@@ -353,6 +357,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
   pipe_["gdn_rec_q4"] = mk("gdn_rec", sizeof(RecPush), {1u});
   pipe_["gdn_rec_s_q4"] = mk("gdn_rec_s", sizeof(RecSPush), {1u});
+  gdnSpl_ = std::getenv("ENGINE_GDN_SPL") ? uint32_t(std::atoi(std::getenv("ENGINE_GDN_SPL"))) : 4u;
+  pipe_["gdn_rec_s4_q4"] = mk("gdn_rec_s4", sizeof(RecSPush), {1u, gdnSpl_, 512u / gdnSpl_});
+  pipe_["gdn_norm_gate_q4"] = mk("gdn_norm_gate", sizeof(RecSPush), {1u});
   if (hasCoop)
     pipe_["gdn_rec_b_q4"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u, 1u});
 
@@ -1159,7 +1166,9 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
     gpu_.dispatch(pipe_["gemv_i8"], g, (diRows + 3u) / 4u, T);
   } else {
     GemvI8BPush g{addr(wd.core), recs, addr(wd.outputScale), di, HCD, diRows, Rec8k, diRows};
-    gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T)), g, (diRows + 3u) / 4u);
+    // HC down (K = 8192, ~260 rows): one row per workgroup, K split over its 4 subgroups
+    if (std::getenv("ENGINE_NO_HC_SPLIT")) gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T)), g, (diRows + 3u) / 4u);
+    else gpu_.dispatch(pipe_.at("gemv_i8_b" + std::to_string(T) + "_s4"), g, diRows);
   }
   gpu_.barrier();
 
@@ -1445,7 +1454,16 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     RecPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"),
                st, R("gated"), addr(p + "gdn.norm"), R("big") + uint64_t(C) * 4,
                c.linKeyHeads, c.linValueHeads, c.eps};
-    gpu_.dispatch(pipe_["gdn_rec_q4"], rc, c.linValueHeads);
+    if (std::getenv("ENGINE_NO_GDN_SPLIT")) {
+      gpu_.dispatch(pipe_["gdn_rec_q4"], rc, c.linValueHeads);
+    } else {
+      // as verify: the split small-batch recurrence with T = 1, state updated in place
+      RecSPush rs{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"), st, st, R("gated"),
+                  addr(p + "gdn.norm"), R("big") + uint64_t(C) * 4, c.linKeyHeads, c.linValueHeads, 1u, C, 0u, c.eps};
+      gpu_.dispatch(pipe_["gdn_rec_s4_q4"], rs, c.linValueHeads * gdnSpl_);
+      gpu_.barrier();
+      gpu_.dispatch(pipe_["gdn_norm_gate_q4"], rs, c.linValueHeads, 1u);
+    }
     gpu_.barrier();
     stamp("gdn.core");
     qwen4_linear(p + "gdn.output", R("gated"), 1, R("tmp"), H, 0, 0, 0, false, false);
@@ -1952,10 +1970,19 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     ConvBPush cv{qkvDst, addr(p + "gdn.convolution"), ringIn, R("conv"), ringOut, C, c.linKeyHeads, 128, Tn, C, c.eps};
     gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
     gpu_.barrier();
+    if (std::getenv("ENGINE_HC_STAMPS")) stamp("gdx.conv");
     RecSPush rc{R("conv"), abDst, addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"),
                 stIn, stOut, R("gated"), addr(p + "gdn.norm"), R("z"),
                 c.linKeyHeads, c.linValueHeads, Tn, C, c.linValueHeads * 128, c.eps};
-    gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+    if (std::getenv("ENGINE_NO_GDN_SPLIT")) {
+      gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+    } else {
+      // 4 workgroups per head (32 state columns each): 128 workgroups instead of 32 stream the 2 MB state
+      // of the layer; RMSNorm + gate in a second tiny kernel (same expressions, bit-identical).
+      gpu_.dispatch(pipe_["gdn_rec_s4_q4"], rc, c.linValueHeads * gdnSpl_);
+      gpu_.barrier();
+      gpu_.dispatch(pipe_["gdn_norm_gate_q4"], rc, c.linValueHeads, Tn);
+    }
     gpu_.barrier();
     stamp("gdn.core");
 
@@ -1994,8 +2021,8 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   gpu_.barrier();
-  const uint32_t gxGu = isGgMoe ? (F / 4u) : isExl3Moe ? (F / 128u) : ((2 * F) / 4);
-  const uint32_t gxDn = isExl3Moe ? (H / 128u) : (H / 8);
+  const uint32_t gxGu = isGgMoe ? (F / 4u / iqRep_) : isExl3Moe ? (F / 128u) : ((2 * F) / 4);
+  const uint32_t gxDn = isExl3Moe ? (H / 128u) : isGgMoe ? (H / 8 / iqRep_) : (H / 8);
   GroupSmallPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"),
                     R("ind"), Tn, E, c.experts, gxGu, gxDn};
   gpu_.dispatch(pipe_["group_small"], gr, 1);
@@ -2169,7 +2196,7 @@ void Model::qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool bat
     } else {
       GemmIqPush hd{addr(hw.core), recs, outLogits, ggHeadZero_.address, ggHeadCnt_.address + uint64_t(T) * 1024u,
                     ggHeadZero_.address, 0, H, c.vocab, hw.ggmlRowBytes, Rec4k, c.vocab, 0u, 0u};
-      gpu_.dispatch(pipe_.at("gemm_iq_" + ts + "_32"), hd, c.vocab / 4u, 1u);
+      gpu_.dispatch(pipe_.at("gemm_iq_" + ts + "_32_r1"), hd, c.vocab / 4u, 1u);  // head: REP 1 is faster
     }
   } else {
     qwen4_linear("text.output_head", cur, T, outLogits, c.vocab, 0, 0, 0, batchMode, verifyMode);
@@ -2489,8 +2516,16 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   stamp("mtp.head");
   gpu_.host_barrier();
   gpu_.submit();
-  if (pleTable_) pleTable_->prefetch(token, prefPrev);
-  gpu_.wait();
+  {
+    auto t0 = std::chrono::steady_clock::now();
+    if (pleTable_) pleTable_->prefetch(token, prefPrev);
+    auto t1 = std::chrono::steady_clock::now();
+    gpu_.wait();
+    auto t2 = std::chrono::steady_clock::now();
+    if (std::getenv("ENGINE_PLE_TRACE"))
+      std::fprintf(stderr, "PLETR prefetch %.3f gpuwait %.3f\n", std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                   std::chrono::duration<double, std::milli>(t2 - t1).count());
+  }
   collect_timing();
 }
 
@@ -2908,7 +2943,9 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
       pleTable_ && c.layers >= 2 &&
       std::find(c.pleLayers.begin(), c.pleLayers.end(), 0u) == c.pleLayers.end();
   if (pleTable_ && !overlapPle) {
+    { auto g0 = std::chrono::steady_clock::now();
     pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);
+    if (std::getenv("ENGINE_PLE_TRACE")) std::fprintf(stderr, "PLETR gather %.3f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count()); }
   }
 
   stamps_.clear();
@@ -2937,7 +2974,9 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     else ++gdnIdx;
     if (overlapPle && i == 0) {
       gpu_.submit_aux();
+      { auto g0 = std::chrono::steady_clock::now();
       pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);
+      if (std::getenv("ENGINE_PLE_TRACE")) std::fprintf(stderr, "PLETR gather %.3f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count()); }
       gpu_.begin_cont();
       gpu_.copy(io_, pleIoOff, batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
       gpu_.barrier();
@@ -2959,6 +2998,17 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     outLogits[t].resize(c.vocab);
     std::memcpy(outLogits[t].data(), src + uint64_t(t) * c.vocab, uint64_t(c.vocab) * 4);
   }
+}
+
+void Model::ple_prefetch_after_commit(const std::vector<uint32_t> &batch, uint32_t keep, uint32_t nextTok) {
+  if (!pleTable_ || keep == 0 || keep > batch.size() || std::getenv("ENGINE_NO_PLE_EARLY")) return;
+  int32_t r0 = pleTokenRing_[0], r1 = pleTokenRing_[1];
+  for (uint32_t k = 0; k < keep; ++k) { r0 = r1; r1 = int32_t(batch[k]); } // ring after the commit
+  if (pleFut_.valid()) pleFut_.wait();
+  pleFut_ = std::async(std::launch::async, [this, nextTok, r0, r1] {
+    const int32_t pv[2] = {r0, r1};
+    try { pleTable_->prefetch(nextTok, pv); } catch (...) {}
+  });
 }
 
 void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
@@ -3007,7 +3057,8 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
       uint64_t convSlot = convBase + uint64_t(gdnIdx) * MaxVerify * C * 4;
       RecSPush rc{convSlot, abSrc, addr(T4(i) + "gdn.a_log"), addr(T4(i) + "gdn.dt_bias"),
                   st, st, 0ull, 0ull, 0ull, c.linKeyHeads, c.linValueHeads, keep, C, 0u, c.eps};
-      gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+      if (std::getenv("ENGINE_NO_GDN_SPLIT")) gpu_.dispatch(pipe_["gdn_rec_s_q4"], rc, c.linValueHeads);
+      else gpu_.dispatch(pipe_["gdn_rec_s4_q4"], rc, c.linValueHeads * gdnSpl_); // replay: no output, no norm
       ++gdnIdx;
     }
     // Exact PLE conv ring rollback: shift old ring[keep..8] -> ring[0..8-keep] via temp, append specPleNorm_[0..keep-1]
