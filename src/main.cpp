@@ -1,4 +1,3 @@
-#include <map>
 // engine: run Qwen3.6-35B-A3B SQ4 on the GPU from token IDs.
 //   engine --model M.gguf --ids 760,6511,314 [--gen N] [--logits FILE]
 //          [--hidden LAYER FILE] [--timing] [--capacity N] [--spv DIR]
@@ -13,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 
@@ -73,6 +73,7 @@ int main(int argc, char **argv) try {
     else if (a == "--draft") { o.draft = next(); o.mtp = true; }
     else if (a == "--engram") o.engram = next();
     else if (a == "--mmproj") o.mmproj = next();
+    else if (a == "--mtp-file") { o.mtpFile = next(); o.mtp = true; }
     else if (a == "--probe-vision") {
       probeVisIn = next();
       probeVisW = uint32_t(std::stoul(next()));

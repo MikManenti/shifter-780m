@@ -41,6 +41,15 @@ def is_ephemeral_request(body):
     )
 
 
+def api_path(path):
+    """Request path without trailing slash; also accepts /chat/completions etc. without /v1
+    (some agent clients call the base URL without /v1, as llama-server allows)."""
+    p = path.split("?", 1)[0].rstrip("/")
+    if p in ("/models", "/chat/completions", "/completions"):
+        p = "/v1" + p
+    return p
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     model: Model = None
@@ -85,13 +94,13 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("chat: error after the response was already sent\n")
 
     def do_GET(self):
-        if self.path.rstrip("/") == "/v1/models":
+        if api_path(self.path) == "/v1/models":
             # max_model_len (as vLLM gives it): the longest conversation the
             # server takes, its --capacity, so a client can size its own limit.
             self.send_json(200, {"object": "list", "data": [
                 {"id": self.model.name, "object": "model", "owned_by": "local",
                  "max_model_len": self.model.engine.capacity}]})
-        elif self.path.rstrip("/") in ("/health", ""):
+        elif api_path(self.path) in ("/health", ""):
             self.send_json(200, {"status": "ok"})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
@@ -104,9 +113,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
-            if self.path.rstrip("/") == "/v1/chat/completions":
+            if api_path(self.path) == "/v1/chat/completions":
                 self.chat(body)
-            elif self.path.rstrip("/") == "/v1/completions":
+            elif api_path(self.path) == "/v1/completions":
                 self.completion(body)
             else:
                 self.send_json(404, {"error": {"message": "not found"}})

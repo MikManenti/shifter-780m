@@ -37,6 +37,7 @@ struct Options {
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
   std::filesystem::path engram; // optional PLE engram GGUF for Qwen4-35B-A3B
   std::filesystem::path mmproj; // optional vision mmproj GGUF for Qwen4-35B-A3B
+  std::filesystem::path mtpFile; // optional standalone MTP safetensors override (e.g. mtp4.safetensors)
 };
 
 struct ImageSpan {
@@ -58,6 +59,7 @@ public:
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
+  uint64_t kv_row_size() const { return kv_row_bytes(); }  // bytes per KV row and head (512 FP16, 272 Q8)
   void reset();
   // Prefix reuse: save / restore the recurrent state and position (and the
   // logits of the last step) in a GPU-side slot. When saveKv is true, also
@@ -151,6 +153,13 @@ private:
   void embed_token(uint32_t token, float *dst) const;
   uint32_t kv_slice_count() const;
   void ensure_kv(uint32_t needPositions);
+public:
+  // Give back the KV/QSA slabs above max(keepPositions, position) (rounded up to a slab).
+  // Returns the positions still committed.
+  uint32_t trim_kv(uint32_t keepPositions);
+  // Bytes of KV + QSA memory per context position (what one parked or live token costs).
+  uint64_t kv_bytes_per_position() const;
+private:
   void collect_timing();
   // ---- A4 prefill on native INT4 WMMA (HSA), see prefill.cpp
   void init_a4();
@@ -267,6 +276,8 @@ private:
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
+  // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).
+  vk::Buffer ggHeadZero_, ggHeadCnt_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;

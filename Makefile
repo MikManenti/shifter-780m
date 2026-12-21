@@ -48,6 +48,13 @@ $(BUILD)/bench_kvq8: bench/bench_kvq8.cpp $(BUILD)/vk.o
 $(BUILD)/bench_attn: bench/bench_attn.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
+$(BUILD)/test_gemv_iq: bench/test_gemv_iq.cpp src/ggml_ref.hpp src/ggml_tables.h $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+$(BUILD)/test_ggml_kernels: bench/test_ggml_kernels.cpp src/ggml_ref.hpp src/ggml_tables.h $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+$(BUILD)/bench_gemm_iq: bench/bench_gemm_iq.cpp bench/iq_ref_tables.h $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+
 $(BUILD)/bench_router: bench/bench_router.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
