@@ -7,8 +7,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler
 
 from shifter_serve.engine import ClientGone, Preempted
-from shifter_serve.generation import Model
+from shifter_serve.generation import Model, THINK_CLOSE_TAG
 from shifter_serve.output import InklingParser, parse_tool_calls
+from shifter_serve import responses as responses_api
 
 
 def is_ephemeral_request(body):
@@ -113,10 +114,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
-            if api_path(self.path) == "/v1/chat/completions":
+            path = api_path(self.path)
+            if path == "/v1/chat/completions":
                 self.chat(body)
-            elif api_path(self.path) == "/v1/completions":
+            elif path == "/v1/completions":
                 self.completion(body)
+            elif path in ("/v1/responses", "/responses"):
+                self.responses_post(body)
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
         except Preempted:
@@ -143,6 +147,19 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             raise ClientGone from e
 
+    def sse_resp(self, event):
+        """Write one Responses API SSE frame: an ``event:`` line plus the
+        ``data:`` line. The Responses wire format names each event with an
+        ``event:`` field (the chat-completions stream is data-only); the JSON
+        payload also carries the same name in its ``type`` field."""
+        name = event.get("type", "message")
+        data = ("event: " + name + "\ndata: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode()
+        try:
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self.wfile.flush()
+        except OSError as e:
+            raise ClientGone from e
+
     def start_stream(self):
         self._stream_open = True
         self.send_response(200)
@@ -158,6 +175,19 @@ class Handler(BaseHTTPRequestHandler):
         self._responded = True
         try:
             self.wfile.write(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
+            self.wfile.flush()
+        except OSError as e:
+            raise ClientGone from e
+
+    def end_resp_stream(self):
+        """Terminate a Responses API chunked stream. Unlike chat completions,
+        the Responses stream has no ``[DONE]`` sentinel (llama.cpp ends it the
+        same way), so only the terminating chunk is written."""
+        self._stream_open = False
+        self._stream_done = True
+        self._responded = True
+        try:
+            self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except OSError as e:
             raise ClientGone from e
@@ -222,7 +252,16 @@ class Handler(BaseHTTPRequestHandler):
             if not ephemeral:
                 m.engine.end_fg_wait()
 
-    def _chat_locked(self, body, ephemeral, serial=None):
+    def _chat_prepare(self, body, ephemeral):
+        """Validate the request and build the generation context.
+
+        Shared by /v1/chat/completions and /v1/responses. Runs before any
+        response bytes are written, so a validation failure (e.g. context
+        capacity exceeded) is reported as a plain JSON error instead of
+        corrupting an in-progress stream.
+
+        Returns a dict with everything _chat_run needs.
+        """
         m = self.model
         cap = m.chat_reasoning_budget(body, ephemeral)
         tkw = m.template_kwargs(body, ephemeral=ephemeral) if cap >= 0 else None
@@ -232,12 +271,147 @@ class Handler(BaseHTTPRequestHandler):
             close_token = m.reasoning_close_token(prompt, ids, tkw)
             if close_token is not None:
                 budget = (cap, close_token)
-        comp_ctx = (prep_ctx[2], prep_ctx[3])
+        if ephemeral:
+            split = sys_split = query_split = preuser_split = None
+        else:
+            split, sys_split, query_split, preuser_split = m.compute_splits(body, ids, prep_ctx=prep_ctx)
+        return {"body": body, "ephemeral": ephemeral, "ids": ids, "images": images,
+                "prompt": prompt, "comp_ctx": (prep_ctx[2], prep_ctx[3]), "budget": budget,
+                "split": split, "sys_split": sys_split,
+                "query_split": query_split, "preuser_split": preuser_split,
+                "thinking": prompt.endswith(("<think>\n", "<think>"))}
+
+    def _chat_run(self, ctx, serial, on_delta=None, on_progress=None):
+        """Run the generation loop over a context from _chat_prepare.
+
+        on_delta: optional callback invoked as on_delta(kind, piece) for each
+        logical output delta (kind is "reasoning" or "content"); invoked only
+        when given, i.e. for streaming requests.
+        on_progress: optional callback for prefill progress events.
+
+        Returns {"reasoning", "content", "calls", "finish", "usage", "stats"}.
+        Raises Preempted when a newer request superseded this one.
+        """
+        m = self.model
+        body, ephemeral = ctx["body"], ctx["ephemeral"]
+        ids, images, comp_ctx = ctx["ids"], ctx["images"], ctx["comp_ctx"]
+        prompt = ctx["prompt"]
+        budget, thinking = ctx["budget"], ctx["thinking"]
+        split, sys_split = ctx["split"], ctx["sys_split"]
+        query_split, preuser_split = ctx["query_split"], ctx["preuser_split"]
         stats = {}
-        thinking = prompt.endswith(("<think>\n", "<think>"))
+        finish = None
+        if m.is_inkling:
+            init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
+            ip = InklingParser(initial_mode=init_mode)
+            for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
+                                    query_split=query_split, preuser_split=preuser_split,
+                                    serial=serial, ephemeral=ephemeral,
+                                    on_progress=on_progress, images=images, comp_ctx=comp_ctx,
+                                    stats_out=stats):
+                if fin:
+                    finish = fin
+                if delta:
+                    for kind, piece in ip.feed(delta):
+                        if on_delta is not None and piece:
+                            on_delta(kind, piece)
+            if finish is None:
+                raise Preempted
+            for kind, piece in ip.finalize():
+                if on_delta is not None and piece:
+                    on_delta(kind, piece)
+            reasoning = ip.reasoning
+            content = ip.content
+            calls = ip.calls
+            if calls:
+                finish = "tool_calls"
+            usage = self._build_usage(m, stats, reasoning)
+            sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
+                             "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % stats)
+            return {"reasoning": reasoning, "content": content, "calls": calls,
+                    "finish": finish, "usage": usage, "stats": stats}
+        text, in_think, held, sent_content = "", thinking, "", ""
+        for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
+                                query_split=query_split, preuser_split=preuser_split,
+                                serial=serial, ephemeral=ephemeral,
+                                on_progress=on_progress, images=images, comp_ctx=comp_ctx,
+                                reasoning_budget=budget, stats_out=stats):
+            text += delta
+            if fin:
+                finish = fin
+            if on_delta is None or not delta:
+                continue
+            held += delta
+            if in_think:
+                if THINK_CLOSE_TAG in held:
+                    r, held = held.split(THINK_CLOSE_TAG, 1)
+                    if r:
+                        on_delta("reasoning", r)
+                    in_think, held = False, held.lstrip("\n")
+                elif not THINK_CLOSE_TAG.startswith(held[-8:].lstrip()) or len(held) > 16:
+                    keep = 8
+                    r, held = held[:-keep], held[-keep:]
+                    if r:
+                        on_delta("reasoning", r)
+            if not in_think and held:
+                if not sent_content:
+                    held = held.lstrip("\n")
+                    if not held:
+                        continue
+                if "<tool_call>" in text.split(THINK_CLOSE_TAG)[-1]:
+                    continue  # tool calls are sent whole at the end
+                safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
+                if safe:
+                    on_delta("content", safe)
+                    sent_content += safe
+                    held = held[len(safe):]
+        if finish is None:
+            raise Preempted
+        reasoning, content = "", text
+        if thinking:
+            if THINK_CLOSE_TAG in text:
+                reasoning, content = text.split(THINK_CLOSE_TAG, 1)
+            else:
+                reasoning, content = text, ""
+        content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))
+        if calls:
+            finish = "tool_calls"
+        usage = self._build_usage(m, stats, reasoning)
+        if stats.get("compaction"):
+            cm = stats["compaction"]
+            comp_note = (f", compact orig={cm['original_prompt_tokens']} eff={cm['effective_prompt_tokens']} "
+                         f"turns={cm['compacted_turns']}/{cm['completed_turns']} masked={cm['masked_tool_outputs']}")
+        else:
+            comp_note = ""
+        sys.stderr.write(("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
+                          "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)" % stats)
+                         + comp_note + "\n")
+        if on_delta is not None:
+            if held and not in_think and not calls:
+                if not sent_content:
+                    held = held.lstrip("\n")
+                if held:
+                    on_delta("content", held)
+            elif in_think and held:
+                on_delta("reasoning", held)
+            if calls and content:
+                if content.startswith(sent_content):
+                    rem = content[len(sent_content):]
+                elif sent_content.rstrip() == content.rstrip():
+                    rem = ""
+                else:
+                    rem = "" if sent_content else content
+                if rem:
+                    on_delta("content", rem)
+        return {"reasoning": reasoning, "content": content, "calls": calls,
+                "finish": finish, "usage": usage, "stats": stats}
+
+    def _chat_locked(self, body, ephemeral, serial=None):
+        m = self.model
+        ctx = self._chat_prepare(body, ephemeral)
+        stream = bool(body.get("stream"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": m.name}
-        stream = bool(body.get("stream"))
         stream_opts = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
         send_prefill = (
             stream
@@ -251,141 +425,20 @@ class Handler(BaseHTTPRequestHandler):
             (lambda info: self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": None}], prefill=info)))
             if send_prefill else None
         )
-        text, in_think, held, sent_content, finish = "", thinking, "", "", None
-        if ephemeral:
-            split = sys_split = query_split = preuser_split = None
-        else:
-            split, sys_split, query_split, preuser_split = m.compute_splits(body, ids, prep_ctx=prep_ctx)
-        if m.is_inkling:
-            init_mode = "text" if prompt.endswith("<|message_model|><|content_text|>") else "idle"
-            ip = InklingParser(initial_mode=init_mode)
-            for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
-                                    query_split=query_split, preuser_split=preuser_split,
-                                    serial=serial, ephemeral=ephemeral,
-                                    on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                    stats_out=stats):
-                if fin:
-                    finish = fin
-                if delta:
-                    for kind, piece in ip.feed(delta):
-                        if stream and piece:
-                            field = "reasoning_content" if kind == "reasoning" else "content"
-                            self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
-            if finish is None:
-                raise Preempted
-            for kind, piece in ip.finalize():
-                if stream and piece:
-                    field = "reasoning_content" if kind == "reasoning" else "content"
-                    self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
-            reasoning = ip.reasoning
-            content = ip.content
-            calls = ip.calls
-            if calls:
-                finish = "tool_calls"
-            usage = self._build_usage(m, stats, reasoning)
-            timings = self._build_timings(stats)
-            sys.stderr.write("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
-                             "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)\n" % stats)
-            if stream:
-                if calls:
-                    self.sse(dict(base, choices=[{"index": 0, "delta": {"tool_calls": [
-                        dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
-                self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}],
-                              usage=usage, timings=timings))
-                self.end_stream()
-                if not ephemeral:
-                    msg = {"role": "assistant", "content": content}
-                    if reasoning:
-                        msg["reasoning_content"] = reasoning.strip("\n")
-                    if calls:
-                        msg["tool_calls"] = calls
-                    m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
-                return
-            msg = {"role": "assistant", "content": content}
-            if reasoning:
-                msg["reasoning_content"] = reasoning.strip("\n")
-            if calls:
-                msg["tool_calls"] = calls
-            self.send_json(200, {"id": cid, "object": "chat.completion", "created": created, "model": m.name,
-                                 "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                                 "usage": usage, "timings": timings})
-            if not ephemeral:
-                m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
-            return
-        for delta, fin in m.run(ids, body, split=split, sys_split=sys_split,
-                                query_split=query_split, preuser_split=preuser_split,
-                                serial=serial, ephemeral=ephemeral,
-                                on_progress=on_progress, images=images, comp_ctx=comp_ctx,
-                                reasoning_budget=budget, stats_out=stats):
-            text += delta
-            if fin:
-                finish = fin
-            if not stream or not delta:
-                continue
-            held += delta
-            if in_think:
-                if "</think>" in held:
-                    r, held = held.split("</think>", 1)
-                    if r:
-                        self.sse(dict(base, choices=[{"index": 0, "delta": {"reasoning_content": r}, "finish_reason": None}]))
-                    in_think, held = False, held.lstrip("\n")
-                elif not "</think>".startswith(held[-8:].lstrip()) or len(held) > 16:
-                    keep = 8
-                    r, held = held[:-keep], held[-keep:]
-                    if r:
-                        self.sse(dict(base, choices=[{"index": 0, "delta": {"reasoning_content": r}, "finish_reason": None}]))
-            if not in_think and held:
-                if not sent_content:
-                    held = held.lstrip("\n")
-                    if not held:
-                        continue
-                if "<tool_call>" in text.split("</think>")[-1]:
-                    continue  # tool calls are sent whole at the end
-                safe = held if "<" not in held[-12:] else held[:held.rfind("<")]
-                if safe:
-                    self.sse(dict(base, choices=[{"index": 0, "delta": {"content": safe}, "finish_reason": None}]))
-                    sent_content += safe
-                    held = held[len(safe):]
-        if finish is None:
-            raise Preempted
-        reasoning, content = "", text
-        if thinking:
-            if "</think>" in text:
-                reasoning, content = text.split("</think>", 1)
-            else:
-                reasoning, content = text, ""
-        content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))
-        if calls:
-            finish = "tool_calls"
-        usage = self._build_usage(m, stats, reasoning)
-        timings = self._build_timings(stats)
-        if stats.get("compaction"):
-            cm = stats["compaction"]
-            comp_note = (f", compact orig={cm['original_prompt_tokens']} eff={cm['effective_prompt_tokens']} "
-                         f"turns={cm['compacted_turns']}/{cm['completed_turns']} masked={cm['masked_tool_outputs']}")
-        else:
-            comp_note = ""
-        sys.stderr.write(("chat: %(prompt_tokens)d prompt (%(prefilled)d prefilled, %(prefill_s).2f s, %(cache)s), "
-                          "%(completion_tokens)d out (%(decode_s).2f s, %(tok_s).1f tok/s%(spec_str)s)" % stats)
-                         + comp_note + "\n")
+
+        def on_delta(kind, piece):
+            field = "reasoning_content" if kind == "reasoning" else "content"
+            self.sse(dict(base, choices=[{"index": 0, "delta": {field: piece}, "finish_reason": None}]))
+
+        result = self._chat_run(ctx, serial,
+                                on_delta=on_delta if stream else None,
+                                on_progress=on_progress)
+        reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
+        finish, usage = result["finish"], result["usage"]
+        timings = self._build_timings(result["stats"])
+
         if stream:
-            if held and not in_think and not calls:
-                if not sent_content:
-                    held = held.lstrip("\n")
-                if held:
-                    self.sse(dict(base, choices=[{"index": 0, "delta": {"content": held}, "finish_reason": None}]))
-            elif in_think and held:
-                self.sse(dict(base, choices=[{"index": 0, "delta": {"reasoning_content": held}, "finish_reason": None}]))
             if calls:
-                if content:
-                    if content.startswith(sent_content):
-                        rem = content[len(sent_content):]
-                    elif sent_content.rstrip() == content.rstrip():
-                        rem = ""
-                    else:
-                        rem = "" if sent_content else content
-                    if rem:
-                        self.sse(dict(base, choices=[{"index": 0, "delta": {"content": rem}, "finish_reason": None}]))
                 self.sse(dict(base, choices=[{"index": 0, "delta": {"tool_calls": [
                     dict(c, index=i) for i, c in enumerate(calls)]}, "finish_reason": None}]))
             self.sse(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": finish}],
@@ -409,6 +462,60 @@ class Handler(BaseHTTPRequestHandler):
                              "usage": usage, "timings": timings})
         if not ephemeral:
             m.notify_turn_finished(body["messages"], msg, body.get("tools"), m.template_kwargs(body, ephemeral=False))
+
+    def responses_post(self, body):
+        """OpenAI Responses API (POST /v1/responses): convert the request to a
+        chat body, run the shared generation pipeline, and format the result as
+        a Responses object (or its SSE event stream)."""
+        m = self.model
+        chat_body = responses_api.responses_to_chat(body)
+        ephemeral = is_ephemeral_request(chat_body)
+        serial = m.engine.begin_fg_wait() if not ephemeral else None
+        try:
+            self._responses_locked(chat_body, body, ephemeral, serial if m.engine.preempt else None)
+        finally:
+            if not ephemeral:
+                m.engine.end_fg_wait()
+
+    def _responses_locked(self, chat_body, resp_body, ephemeral, serial=None):
+        m = self.model
+        ctx = self._chat_prepare(chat_body, ephemeral)
+        stream = bool(resp_body.get("stream"))
+        resp_id = "resp_" + uuid.uuid4().hex
+        created_at = int(time.time())
+        if stream:
+            self.start_stream()
+            emitter = responses_api.ResponsesStream(resp_id, m.name, created_at)
+            for event in emitter.start_events():
+                self.sse_resp(event)
+
+            def on_delta(kind, piece):
+                for event in (emitter.reasoning_delta(piece) if kind == "reasoning"
+                              else emitter.content_delta(piece)):
+                    self.sse_resp(event)
+        else:
+            emitter = None
+            on_delta = None
+
+        result = self._chat_run(ctx, serial, on_delta=on_delta)
+        reasoning, content, calls = result["reasoning"], result["content"], result["calls"]
+        finish, usage = result["finish"], result["usage"]
+
+        if stream:
+            for event in emitter.final_events(reasoning, content, calls, finish, usage):
+                self.sse_resp(event)
+            self.end_resp_stream()
+        else:
+            self.send_json(200, responses_api.build_responses_response(
+                resp_id, m.name, created_at, reasoning, content, calls, finish, usage))
+        if not ephemeral:
+            msg = {"role": "assistant", "content": content}
+            if reasoning:
+                msg["reasoning_content"] = reasoning.strip("\n")
+            if calls:
+                msg["tool_calls"] = calls
+            m.notify_turn_finished(chat_body["messages"], msg, chat_body.get("tools"),
+                                   m.template_kwargs(chat_body, ephemeral=False))
 
     def completion(self, body):
         m = self.model

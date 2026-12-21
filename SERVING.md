@@ -188,6 +188,83 @@ Client notes:
 
 ---
 
+## Responses API (OpenAI `/v1/responses`)
+
+`POST /v1/responses` (and the un-prefixed `POST /responses`) speaks the OpenAI **Responses API**. `serve.py` converts the request into the same chat-completions body handled by `/v1/chat/completions`, runs the shared generation pipeline, and formats the result as a Responses object or its SSE event stream.
+
+### Request
+
+- `input` (required): a string (→ a user message) or an array of **input items**.
+- `instructions`: a string → a leading `system` message.
+- `tools`: array of `{"type": "function", "function": {...}}`. Non-function tools are skipped; each function tool gets `"strict": true` added.
+- `max_output_tokens`: mapped to chat `max_tokens`.
+- `reasoning.effort`: mapped to `reasoning_effort`.
+- `text.format`: `json_schema` → `response_format` (`json_schema` with the schema's `type` removed), `json_object`/`text` → `response_format` as-is.
+- `extra_params`: merged into the chat body (e.g. `seed`, `min_p`).
+- `previous_response_id`: **not supported** — rejected with `400`.
+
+Input items:
+
+| Item | Fields | Becomes |
+|---|---|---|
+| `input_message` | `role` (`user`/`system`/`developer`), `content`: `[{"type": "input_text", "text": ...}, {"type": "input_image", "image_url": ...}]` | a `user`/`system`/`developer` message |
+| `message` | `role: "assistant"`, `type: "message"`, `content` (string, or an array of `{"type": "output_text"/"input_text", "text": ...}` / `{"type": "refusal", "refusal": ...}`) | an assistant message (merged into the preceding assistant turn when one is present) |
+| `function_call` | `type: "function_call"`, `name`, `arguments`, `call_id` | an assistant tool call |
+| `function_call_output` | `type: "function_call_output"`, `call_id`, `output` (`string`, or `input_text`/`input_image` parts) | a `tool`-role message |
+| `reasoning` | `type: "reasoning"`, `summary`, `content: [{"text": ...}]` | `reasoning_content` on the preceding assistant turn |
+
+`input_file` items are rejected.
+
+### Non-streaming response
+
+`200` with a `response` object:
+
+```json
+{
+  "id": "resp_0123456789abcdef0123456789abcdef",
+  "object": "response",
+  "status": "completed",
+  "created_at": 1733338000,
+  "completed_at": 1733338001,
+  "model": "qwen4-35b-a3b-shi4",
+  "incomplete_details": null,
+  "output": [
+    {"id": "rs_…", "type": "reasoning", "summary": [],
+     "content": [{"type": "reasoning_text", "text": "..."}], "encrypted_content": "", "status": "completed"},
+    {"id": "msg_…", "type": "message", "role": "assistant", "status": "completed",
+     "content": [{"type": "output_text", "annotations": [], "logprobs": [], "text": "..."}]}
+  ],
+  "usage": {"input_tokens": 42, "output_tokens": 17, "total_tokens": 59,
+            "input_tokens_details": {"cached_tokens": 0}}
+}
+```
+
+- Item ids: reasoning `rs_`, message `msg_`, function call `fc_`; a function call's `call_id` is `call_…`.
+- `status`: `completed`, or `incomplete` with `incomplete_details: {"reason": "max_output_tokens"}` when `max_output_tokens` cut the reply short.
+- `usage`: `input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens`, and `output_tokens_details.reasoning_tokens` when reasoning was produced.
+
+### Streaming
+
+`"stream": true` emits an SSE stream of named events (`event: <type>` + `data: <json>`), one frame per event, with no `[DONE]` sentinel — the stream ends with a terminating zero-length chunk, like the chat stream:
+
+```
+event: response.created
+data: {"type": "response.created", "response": {"id": "resp_…", "object": "response", "status": "in_progress"}}
+
+event: response.output_item.added
+data: {"type": "response.output_item.added", "output_index": 0, "item": {…}}
+```
+
+Event order (skipped events omitted): `response.created` → `response.in_progress`; per reasoning block `response.output_item.added` → `response.reasoning_text.delta` ×N → `response.output_item.done`; per message `response.output_item.added` → `response.content_part.added` → `response.output_text.delta` ×N → `response.output_text.done` → `response.content_part.done` → `response.output_item.done`; per tool call `response.output_item.added` → `response.function_call_arguments.done` (unless the call is itself incomplete) → `response.output_item.done`. The terminal event is `response.completed` (or `response.incomplete` when truncated), carrying the full `output` and `usage`.
+
+### Behavior notes
+
+- **Shared pipeline:** thinking (`enable_thinking`/`reasoning_effort`), tool calls, image input, speculative decoding, and background compaction behave exactly as on `/v1/chat/completions`. (Responses streaming does not emit the chat `prefill` progress heartbeats.)
+- **Validation before streaming:** a missing `input`, an unrecognized input item, or a `previous_response_id` returns a clean JSON `400` before any stream bytes are written.
+- **Truncation:** `max_output_tokens` that ends generation first yields `status: incomplete` / `incomplete_details.reason: max_output_tokens`, matching the Responses contract.
+
+---
+
 ## Streaming errors and worker recovery
 
 - `POST /v1/chat/completions` with `"stream": true` commits the `200` chunked SSE response before prompt prefill. If the request fails after that point, the stream carries a single error event and a terminating zero-length chunk instead of a second HTTP status line:

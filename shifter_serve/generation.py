@@ -47,6 +47,12 @@ from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
+# The following helps AI agents. If the think close tag appears within the thinking
+# block, as part of the reasoning, the block will be closed and the rest of the
+# text will be sent as the answer. While this is a simple trick it works as the
+# LLM will never use the think close tag as normal text or while calling tools
+THINK_OPEN_TAG = "<think" + ">"
+THINK_CLOSE_TAG = "</think" + ">"
 
 
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
@@ -456,19 +462,19 @@ class Model:
     def reasoning_close_token(self, prompt, ids, tkw):
         thinking_off = tkw.get("enable_thinking") is False or tkw.get("reasoning_effort") == "off"
         if thinking_off:
-            if prompt.endswith(("<think>", "<think>\n")):
+            if prompt.endswith((THINK_OPEN_TAG, THINK_OPEN_TAG + "\n")):
                 raise ValueError("Qwen4 template opens a thinking block with thinking disabled")
             return None
-        opener = "<|im_start|>assistant\n<think>"
+        opener = "<|im_start|>assistant\n" + THINK_OPEN_TAG
         if not prompt.endswith((opener, opener + "\n")):
             raise ValueError("reasoning_budget_tokens requires a Qwen4 assistant thinking prefix")
         encode = lambda text: self.tok.encode(text, add_special_tokens=False).ids
-        open_ids, close_ids = encode("<think>"), encode("</think>")
+        open_ids, close_ids = encode(THINK_OPEN_TAG), encode(THINK_CLOSE_TAG)
         if (len(open_ids) != 1 or len(close_ids) != 1 or open_ids == close_ids
                 or not all(0 <= tok < self.engine.vocab for tok in open_ids + close_ids)
                 or close_ids[0] in self.eos
-                or self.tok.decode(open_ids, skip_special_tokens=False) != "<think>"
-                or self.tok.decode(close_ids, skip_special_tokens=False) != "</think>"):
+                or self.tok.decode(open_ids, skip_special_tokens=False) != THINK_OPEN_TAG
+                or self.tok.decode(close_ids, skip_special_tokens=False) != THINK_CLOSE_TAG):
             raise ValueError("reasoning_budget_tokens requires single-token Qwen4 thinking markers")
         tail = open_ids + (encode("\n") if prompt.endswith("\n") else [])
         if ids[-len(tail):] != tail:
@@ -882,7 +888,7 @@ class Model:
             stops = [stops]
         e = self.engine
         budget = None
-        close_text = "</think" + ">"
+        close_text = THINK_CLOSE_TAG
         if reasoning_budget is not None and not ephemeral:
             left, close_id = reasoning_budget
             budget = {"active": True, "left": int(left)}
