@@ -214,4 +214,8 @@ Community performance & reliability contributions:
 - **[`@takoa`](https://github.com/takoa)** for fixing the inter-subgroup `sRem` race and partial-wave streaming histogram overcount in QSA Top-K (#30).
 - **[`@milkboyinchina`](https://github.com/milkboyinchina)** for full RDNA2 / Radeon 680M (`gfx1033`) support — runtime WMMA gating, Wave32 `dp4a`/FP32-FMA prefill, dense/QSA FlashAttention, and ViT fallback shaders, MTP verify fallbacks, and `ENGINE_NO_WMMA=1` (#29).
 
+Community packaging & integrations:
+
+- **[`@enricotagliavini`](https://github.com/enricotagliavini)** for [`shifter-780m-rpm`](https://github.com/enricotagliavini/shifter-780m-rpm) — Fedora/RPM packaging and a llama-server compatibility layer for using shifter-780m with tools like Lemonade AI.
+
 Apache License 2.0 — see [`LICENSE`](LICENSE). Third-party `third_party/nlohmann/json.hpp` is MIT-licensed.
