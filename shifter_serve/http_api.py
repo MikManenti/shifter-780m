@@ -12,6 +12,24 @@ from shifter_serve.output import InklingParser, parse_tool_calls
 from shifter_serve import responses as responses_api
 
 
+def _think_close_index(held):
+    """Index of a think-close tag that ends the reasoning block, or None.
+
+    Matches llama.cpp: the block ends at ``\\n</think>`` (the tag at the start of
+    a line) or at a bare ``</think>``. Streaming feeds the tag in as its own
+    token, so a real close sits at the start of the buffer, at the start of a
+    line, or just arrived at the end of the buffer. A tag found mid-line (text
+    before and after it) is not a close and returns None so the caller keeps it
+    as reasoning instead of closing early and leaking reasoning into the answer.
+    """
+    i = held.find(THINK_CLOSE_TAG)
+    while i >= 0:
+        if i == 0 or held[i - 1] == "\n" or i + len(THINK_CLOSE_TAG) == len(held):
+            return i
+        i = held.find(THINK_CLOSE_TAG, i + 1)
+    return None
+
+
 def is_ephemeral_request(body):
     """Detect one-shot background utility prompts (e.g. OpenCode session titling)
     that should never be cached and don't need long chain-of-thought thinking."""
@@ -343,11 +361,12 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             held += delta
             if in_think:
-                if THINK_CLOSE_TAG in held:
-                    r, held = held.split(THINK_CLOSE_TAG, 1)
+                close_at = _think_close_index(held)
+                if close_at is not None:
+                    r, held = held[:close_at], held[close_at + len(THINK_CLOSE_TAG):].lstrip("\n")
                     if r:
                         on_delta("reasoning", r)
-                    in_think, held = False, held.lstrip("\n")
+                    in_think = False
                 elif not THINK_CLOSE_TAG.startswith(held[-8:].lstrip()) or len(held) > 16:
                     keep = 8
                     r, held = held[:-keep], held[-keep:]
@@ -369,8 +388,11 @@ class Handler(BaseHTTPRequestHandler):
             raise Preempted
         reasoning, content = "", text
         if thinking:
-            if THINK_CLOSE_TAG in text:
-                reasoning, content = text.split(THINK_CLOSE_TAG, 1)
+            close_at = _think_close_index(text)
+            if close_at is None:
+                close_at = text.find(THINK_CLOSE_TAG)
+            if close_at >= 0:
+                reasoning, content = text[:close_at], text[close_at + len(THINK_CLOSE_TAG):]
             else:
                 reasoning, content = text, ""
         content, calls = parse_tool_calls(content.strip("\n"), body.get("tools"))

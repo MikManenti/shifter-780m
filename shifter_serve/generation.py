@@ -47,10 +47,12 @@ from .tool_grammar import TOOL_XML_RE, token_byte_table, tool_grammar_tools
 
 INKLING_EOS = (200006, 199999)  # <|content_model_end_sampling|>, <|endoftext|>
 QWEN4_IMAGE_TOKEN_ID = 248056   # <|image_pad|>
-# The following helps AI agents. If the think close tag appears within the thinking
-# block, as part of the reasoning, the block will be closed and the rest of the
-# text will be sent as the answer. While this is a simple trick it works as the
-# LLM will never use the think close tag as normal text or while calling tools
+# The following helps AI agents split the thinking block from the answer. The
+# close tag is recognised only at a line boundary (start of the buffer, start of
+# a line, or just arrived at the end of the buffer), matching llama.cpp; a tag
+# found mid-line is kept as reasoning instead, so it cannot close early and leak
+# reasoning into the answer. The LLM will not use the close tag as normal text
+# or while calling tools, so the first boundary-tag ends the block.
 THINK_OPEN_TAG = "<think" + ">"
 THINK_CLOSE_TAG = "</think" + ">"
 
