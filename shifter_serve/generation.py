@@ -1000,6 +1000,7 @@ class Model:
                      "decode_s": decode_s,
                      "tok_s": len(out) / decode_s if len(out) else 0.0,
                      "spec_str": spec_str,
+                     "spec_rounds": rounds, "spec_accepted": acc, "spec_drafted": dr,
                      "compaction": comp_meta}
             if stats_out is not None and finish is not None:
                 stats_out.update(stats)
